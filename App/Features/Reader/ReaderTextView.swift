@@ -623,8 +623,12 @@ struct ReaderTextView: UIViewRepresentable {
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.layoutGeneration == generation else { return }
-                view.layoutManager.ensureLayout(for: view.textContainer)
                 if self.parent.pageAnimation != 3 {
+                    // 分页缓存命中时不再整章重排（低端机上整章 ensureLayout 会卡住主线程，语音已经往下读了页面才翻）。
+                    let key = "\(self.styleKey)|\(view.bounds.size)|\(view.textContainerInset)|\(view.textContainer.size.width)"
+                    if self.paginationKey != key || self.cachedPages.isEmpty {
+                        view.layoutManager.ensureLayout(for: view.textContainer)
+                    }
                     let pages = self.pages(in: view)
                     let page = characterPosition == 0 ? pages.first : pages.first {
                         NSLocationInRange(location, $0.characterRange)
@@ -634,6 +638,7 @@ struct ReaderTextView: UIViewRepresentable {
                     self.reportPage(in: view)
                     return
                 }
+                view.layoutManager.ensureLayout(for: view.textContainer)
                 let glyph = view.layoutManager.glyphIndexForCharacter(at: location)
                 var point = view.layoutManager.boundingRect(
                     forGlyphRange: NSRange(location: glyph, length: 1),

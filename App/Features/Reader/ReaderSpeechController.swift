@@ -131,6 +131,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var offlineTask: Task<Void, Never>?
     private var offlinePrefetchTasks: [Task<Void, Never>] = []
     private var offlineVoiceID = OfflineTTSVoiceCatalog.defaultVoiceID
+    private var offlineNextPlayer: AVAudioPlayer?
+    private var offlineNextPlayerIndex = -1
+    private var offlineNextPrepareTask: Task<Void, Never>?
     private var segmentIndexOffset = 0
     private var followsSystemRate = true
     private var speechRate = 5
@@ -201,6 +204,11 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         httpEngine = nil
         offlineTask?.cancel()
         offlineTask = nil
+        offlineNextPrepareTask?.cancel()
+        offlineNextPrepareTask = nil
+        offlineNextPlayer?.stop()
+        offlineNextPlayer = nil
+        offlineNextPlayerIndex = -1
         offlinePrefetchTasks.forEach { $0.cancel() }
         offlinePrefetchTasks.removeAll()
         offlineSegments = []
@@ -319,9 +327,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         guard !offlineSegments.isEmpty else { return }
         offlineSegmentIndex = 0
         offlineActive = true
+        offlineNextPlayer = nil
+        offlineNextPlayerIndex = -1
         self.segmentIndexOffset = max(segmentIndexOffset, 0)
         isSpeaking = true
         isPaused = false
+        // 先把模型在后台读进内存，首句不用等加载。
+        OfflineTTSService.shared.warmUp()
         playCurrentOfflineSegment()
     }
 
@@ -374,15 +386,34 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             stop()
             return
         }
-        if offlineParagraphIndex.indices.contains(offlineSegmentIndex) {
-            currentSegmentIndex = segmentIndexOffset + offlineParagraphIndex[offlineSegmentIndex]
+        updateOfflineSegmentIndex()
+
+        // 上一句播放时已经把下一句合成并 prepare 好，直接无缝接上，避免句间停顿。
+        if let ready = offlineNextPlayer, offlineNextPlayerIndex == offlineSegmentIndex {
+            offlineNextPlayer = nil
+            offlineNextPlayerIndex = -1
+            audioPlayer = ready
+            ready.delegate = self
+            isPaused = false
+            isSpeaking = ready.play()
+            afterOfflineSegmentStarted()
+            return
         }
+        if offlineNextPlayer != nil {
+            offlineNextPlayer?.stop()
+            offlineNextPlayer = nil
+            offlineNextPlayerIndex = -1
+        }
+
         let text = offlineSegments[offlineSegmentIndex]
         let sid = offlineVoiceID
         let speed = offlineSpeechSpeed
         offlineTask?.cancel()
         offlineTask = Task { [weak self] in
             guard let self else { return }
+            // 留出一帧让界面先把当前段翻到位，再开始出声，避免"声音先到、画面晚一句"。
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            guard !Task.isCancelled else { return }
             do {
                 let data = try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
                 try Task.checkCancellation()
@@ -390,6 +421,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 self.isPaused = false
                 self.updateNowPlaying()
                 if !self.isSpeaking { throw CocoaError(.fileReadCorruptFile) }
+                self.afterOfflineSegmentStarted()
             } catch is CancellationError {
                 return
             } catch {
@@ -397,9 +429,49 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 self.stop()
             }
         }
-        prefetchOfflineTexts(
-            Array(offlineSegments.dropFirst(offlineSegmentIndex + 1).prefix(2))
-        )
+    }
+
+    private func updateOfflineSegmentIndex() {
+        if offlineParagraphIndex.indices.contains(offlineSegmentIndex) {
+            currentSegmentIndex = segmentIndexOffset + offlineParagraphIndex[offlineSegmentIndex]
+        }
+    }
+
+    /// 当前句开始播放后：预取后续若干句，并提前合成、准备下一句的播放器。
+    private func afterOfflineSegmentStarted() {
+        updateNowPlaying()
+        let ahead = Array(offlineSegments.dropFirst(offlineSegmentIndex + 1).prefix(5))
+        offlinePrefetchTasks.forEach { $0.cancel() }
+        offlinePrefetchTasks.removeAll()
+        prefetchOfflineTexts(ahead)
+        prepareNextOfflinePlayer()
+    }
+
+    /// 后台合成下一句并创建好 AVAudioPlayer，delegate 回调时直接 play，消除句间空隙。
+    private func prepareNextOfflinePlayer() {
+        let nextIndex = offlineSegmentIndex + 1
+        guard offlineSegments.indices.contains(nextIndex) else { return }
+        if offlineNextPlayer != nil, offlineNextPlayerIndex == nextIndex { return }
+        let text = offlineSegments[nextIndex]
+        let sid = offlineVoiceID
+        let speed = offlineSpeechSpeed
+        offlineNextPrepareTask?.cancel()
+        offlineNextPrepareTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
+                try Task.checkCancellation()
+                let player = try AVAudioPlayer(data: data)
+                player.prepareToPlay()
+                guard !Task.isCancelled, self.offlineActive,
+                      self.offlineSegmentIndex + 1 == nextIndex else { return }
+                self.offlineNextPlayer?.stop()
+                self.offlineNextPlayer = player
+                self.offlineNextPlayerIndex = nextIndex
+            } catch {
+                // 预准备失败不打断播放，等真正切到这句时再走常规合成路径并提示错误。
+            }
+        }
     }
 
     /// 按标点切句并合并成 40~48 字左右的小段，首句更短，出声更快。
@@ -418,7 +490,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 buffer = ""
             }
             for sentence in Self.sentences(in: paragraph) {
-                if buffer.count + sentence.count <= 48 {
+                // 第一句短一些（≤24 字），出声更快；之后 44 字左右一段，减少切段次数。
+                let limit = chunks.isEmpty && buffer.isEmpty ? 24 : 44
+                if buffer.count + sentence.count <= limit {
                     buffer += sentence
                     continue
                 }
@@ -648,21 +722,6 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         skipBackward(usesChapterPreference: false)
     }
 
-    /// 未指定音色时优先选已安装的高质量中文音色（premium > enhanced > default），
-    /// 避免 `AVSpeechSynthesisVoice(language:)` 直接返回系统精简音色。
-    private static func bestChineseVoice() -> AVSpeechSynthesisVoice? {
-        let chineseVoices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("zh") }
-        let simplified = chineseVoices.filter { $0.language == "zh-CN" }
-        let candidates = simplified.isEmpty ? chineseVoices : simplified
-        let best = candidates.max { lhs, rhs in
-            if lhs.quality.rawValue != rhs.quality.rawValue {
-                return lhs.quality.rawValue < rhs.quality.rawValue
-            }
-            return lhs.identifier < rhs.identifier
-        }
-        return best ?? AVSpeechSynthesisVoice(language: "zh-CN")
-    }
-
     private func playCurrentSystemSegment() {
         guard systemSegments.indices.contains(systemSegmentIndex) else {
             finishNaturally()
@@ -670,7 +729,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
         let utterance = AVSpeechUtterance(string: systemSegments[systemSegmentIndex])
         let selectedVoice = voiceIdentifier.isEmpty ? nil : AVSpeechSynthesisVoice(identifier: voiceIdentifier)
-        utterance.voice = selectedVoice ?? Self.bestChineseVoice()
+        utterance.voice = selectedVoice ?? AVSpeechSynthesisVoice(language: "zh-CN")
         let multiplier = followsSystemRate ? 1 : Float(speechRate + 5) / 10
         utterance.rate = min(
             max(AVSpeechUtteranceDefaultSpeechRate * multiplier, AVSpeechUtteranceMinimumSpeechRate),
@@ -740,9 +799,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         audioPlayer = nil
         offlineTask?.cancel()
         offlineTask = nil
+        offlineNextPrepareTask?.cancel()
+        offlineNextPrepareTask = nil
+        offlineNextPlayer?.stop()
+        offlineNextPlayer = nil
+        offlineNextPlayerIndex = -1
     }
 
-    private func changeSystemSegment(to index: Int) {        isChangingSystemSegment = true
+    private func changeSystemSegment(to index: Int) {
+        isChangingSystemSegment = true
         synthesizer.stopSpeaking(at: .immediate)
         systemSegmentIndex = index
         playCurrentSystemSegment()

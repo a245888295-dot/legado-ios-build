@@ -73,7 +73,7 @@ struct OfflineTTSView: View {
                     HStack {
                         Text("当前音色")
                         Spacer()
-                        Text(selectedVoice.displayName)
+                        Text(selectedVoice.friendlyName)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -252,8 +252,8 @@ struct OfflineTTSVoiceListView: View {
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(voice.name)
-                                Text(voice.gender)
+                                Text(voice.friendlyName)
+                                Text("\(voice.gender) · 编号 \(voice.name)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -300,6 +300,7 @@ struct OfflineTTSVoiceListView: View {
         }
         errorMessage = nil
         previewingID = voice.id
+        OfflineTTSService.shared.warmUp()
         previewTask = Task { @MainActor in
             do {
                 let data = try await OfflineTTSService.shared.wav(

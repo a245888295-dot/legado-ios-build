@@ -108,8 +108,7 @@ struct ReaderView: View {
     @AppStorage("autoReadSpeed") private var autoReadSpeed = 10
     @AppStorage("ttsFollowSys") private var ttsFollowSystem = true
     @AppStorage("ttsSpeechRate") private var ttsSpeechRate = 5
-    @AppStorage("appTtsEngine") private var appTTSEngine = ""
-    @AppStorage("systemTtsVoice") private var systemTTSVoice = ""
+    @AppStorage("appTtsEngine") private var appTTSEngine = "__offline__"
     @AppStorage("offlineTtsVoice") private var offlineTTSVoice = OfflineTTSVoiceCatalog.defaultVoiceID
     @AppStorage("readAloudByPage") private var readAloudByPage = false
     @AppStorage("streamReadAloudAudio") private var streamReadAloudAudio = true
@@ -405,8 +404,8 @@ struct ReaderView: View {
         }
         .onChange(of: speech.currentSegmentIndex) { index in
             guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
-            readerJumpPosition = nil
-            DispatchQueue.main.async { readerJumpPosition = model.paragraphs[index].id }
+            let target = model.paragraphs[index].id
+            if readerJumpPosition != target { readerJumpPosition = target }
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -1841,51 +1840,44 @@ struct ReaderView: View {
                     }
                 }
 
-                Section("朗读") {
+                Section {
                     Picker("全局朗读引擎", selection: $appTTSEngine) {
-                        Text("系统 TTS").tag("")
                         Text("离线引擎（Kokoro）").tag(Self.offlineEngineTag)
+                        Text("系统 TTS").tag("")
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
                     }
                     Picker("本书朗读引擎", selection: bookTTSEngineBinding) {
                         Text("跟随全局").tag("__global__")
-                        Text("系统 TTS").tag("")
                         Text("离线引擎（Kokoro）").tag(Self.offlineEngineTag)
+                        Text("系统 TTS").tag("")
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
                     }
-                    NavigationLink(destination: OfflineTTSView()) {
-                        HStack {
-                            Text("离线引擎设置")
-                            Spacer()
-                            Text(offlineTTSEngineSummary)
-                                .foregroundStyle(.secondary)
+                    if usesOfflineEngine {
+                        NavigationLink(destination: OfflineTTSView()) {
+                            HStack {
+                                Text("离线音色")
+                                Spacer()
+                                Text(offlineTTSEngineSummary)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                    }
-                    if usesOfflineEngine && !OfflineTTSLocator.isInstalled {
-                        Text("尚未导入 Kokoro 模型，离线朗读暂时无法出声。点上面“离线引擎设置”导入模型文件夹。")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
-                    Picker("系统声音", selection: $systemTTSVoice) {
-                        Text("自动选择最佳中文音色").tag("")
-                        ForEach(systemTTSVoices, id: \.identifier) { voice in
-                            Text("\(voice.name)（\(voice.language)）\(qualityLabel(voice.quality))").tag(voice.identifier)
+                        if !OfflineTTSLocator.isInstalled {
+                            Text("尚未导入 Kokoro 模型，离线朗读暂时无法出声。点上面“离线音色”导入模型文件夹。")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
                         }
-                    }
-                    if !systemTTSVoices.isEmpty && !hasDownloadedHighQualityChineseVoice {
-                        Text("当前只有精简音色，机械感较重。到 设置 → 辅助功能 → 朗读内容 → 声音 → 中文 下载「增强」或「高级」音色，下载后可完全离线使用。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
                     }
                     Toggle("跟随系统语速", isOn: $ttsFollowSystem)
                     Stepper("朗读语速：\(ttsSpeechRate)", value: $ttsSpeechRate, in: 0...45)
                         .disabled(ttsFollowSystem)
                     Toggle("按页朗读", isOn: $readAloudByPage)
-                    Toggle("流式播放在线音频", isOn: $streamReadAloudAudio)
+                    if selectedHTTPEngine != nil {
+                        Toggle("流式播放在线音频", isOn: $streamReadAloudAudio)
+                    }
                     Toggle("朗读时保持亮屏", isOn: $readAloudWakeLock)
                     Toggle("忽略音频焦点", isOn: $ignoreAudioFocus)
                     Toggle("忽略焦点时仍在来电时暂停", isOn: $pauseReadAloudWhilePhoneCalls)
@@ -1900,6 +1892,10 @@ struct ReaderView: View {
                     if let error = speech.errorMessage {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
+                } header: {
+                    Text("朗读")
+                } footer: {
+                    Text("日常听书选「离线引擎（Kokoro）」即可，完全离线不耗流量；「系统 TTS」是苹果自带朗读，音色较机械；其余在线引擎需要联网。")
                 }
 
                 Section("操作") {
@@ -2351,9 +2347,19 @@ struct ReaderView: View {
         }
         speechPageIndex += 1
         let nextPosition = readerPageRanges[speechPageIndex].location
+        let targetPage = speechPageIndex
         readerPosition = nextPosition
         readerJumpPosition = nextPosition
-        speakPage(at: speechPageIndex)
+        let generation = speechStartGeneration
+        // 先让页面翻到新位置，再开始合成/播放下一页，避免声音先到、画面晚一句。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard generation == speechStartGeneration,
+                  readAloudByPage,
+                  speechPageIndex == targetPage,
+                  !speech.isSpeaking,
+                  !speech.isPaused else { return }
+            speakPage(at: targetPage)
+        }
     }
 
     private func prefetchNextChapterSpeech(engine: HttpTTS) {
@@ -2440,7 +2446,7 @@ struct ReaderView: View {
             speechRate: ttsSpeechRate,
             readByPage: readAloudByPage,
             streamsHTTPAudio: streamReadAloudAudio,
-            voiceIdentifier: systemTTSVoice,
+            voiceIdentifier: "",
             ignoresAudioFocus: ignoreAudioFocus,
             pausesForPhoneCalls: pauseReadAloudWhilePhoneCalls,
             mediaButtonPerNext: mediaButtonPerNext,
@@ -2475,31 +2481,7 @@ struct ReaderView: View {
 
     private var offlineTTSEngineSummary: String {
         let voice = OfflineTTSVoiceCatalog.voice(for: offlineTTSVoice) ?? OfflineTTSVoiceCatalog.defaultVoice
-        return OfflineTTSLocator.isInstalled ? "已安装 · \(voice.name)" : "未安装模型"
-    }
-
-    private var systemTTSVoices: [AVSpeechSynthesisVoice] {
-        AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix("zh") }
-            .sorted { lhs, rhs in
-                if lhs.quality.rawValue != rhs.quality.rawValue {
-                    return lhs.quality.rawValue > rhs.quality.rawValue
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
-    }
-
-    /// 是否已安装「增强」或「高级」质量的中文音色（需要在系统设置里手动下载）。
-    private var hasDownloadedHighQualityChineseVoice: Bool {
-        systemTTSVoices.contains { $0.quality != .default }
-    }
-
-    private func qualityLabel(_ quality: AVSpeechSynthesisVoiceQuality) -> String {
-        switch quality {
-        case .premium: return " · 高级"
-        case .enhanced: return " · 增强"
-        default: return " · 精简"
-        }
+        return OfflineTTSLocator.isInstalled ? voice.friendlyName : "未安装模型"
     }
 
     private var bookTTSEngineBinding: Binding<String> {

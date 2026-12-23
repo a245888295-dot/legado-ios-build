@@ -43,6 +43,14 @@ struct OfflineTTSVoice: Identifiable, Hashable, Sendable {
     let gender: String
 
     var displayName: String { "\(name) · \(gender)" }
+
+    /// 给用户的简短名称：zf_001 -> 女声 01，zm_009 -> 男声 09。
+    var friendlyName: String {
+        let digits = name.split(separator: "_").last.map(String.init) ?? name
+        let number = Int(digits).map { String(format: "%02d", $0) } ?? digits
+        let prefix = name.hasPrefix("zm_") ? "男声" : "女声"
+        return "\(prefix) \(number)"
+    }
 }
 
 /// Kokoro multi-lang v1.1 的中文音色表（官方 sid → name 映射，见 sherpa-onnx 文档）。
@@ -293,7 +301,8 @@ final class OfflineTTSEngine {
     init(installation: OfflineTTSInstallation) throws {
         let lexicon = installation.lexicons.map(\.path).joined(separator: ",")
         let rules = installation.ruleFSTs.map(\.path).joined(separator: ",")
-        let threads = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 4))
+        // 合成是纯 CPU 计算，尽量用满可用核心（上限 6 防止低端机过度发热）。
+        let threads = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 6))
         let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
             model: installation.model.path,
             voices: installation.voices.path,
@@ -321,15 +330,15 @@ final class OfflineTTSEngine {
 
     var sampleRate: Int { Int(wrapper.sampleRate) }
 
-    /// 同步合成并返回 WAV 数据。
+    /// 同步合成并返回 WAV 数据。直接取浮点采样裁静音、做音量归一化后编码为 16-bit PCM，
+    /// 不再落临时文件。
     func wav(text: String, sid: Int, speed: Float) throws -> Data {
         let audio = wrapper.generate(text: text, sid: sid, speed: speed)
         guard audio.n > 0 else { throw OfflineTTSError.emptyAudio }
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("legado-offline-tts-\(UUID().uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: url) }
-        guard audio.save(filename: url.path) == 1 else { throw OfflineTTSError.saveFailed }
-        return try Data(contentsOf: url)
+        let samples = audio.samples
+        guard !samples.isEmpty else { throw OfflineTTSError.emptyAudio }
+        let rate = Int(audio.sampleRate)
+        return OfflineTTSAudioProcessor.wavData(samples: samples, sampleRate: rate > 0 ? rate : 24_000)
     }
     #else
     init(installation: OfflineTTSInstallation) throws {
@@ -342,6 +351,82 @@ final class OfflineTTSEngine {
         throw OfflineTTSError.runtimeUnavailable
     }
     #endif
+}
+
+/// 把 sherpa-onnx 输出的浮点采样处理为可直接播放的 WAV：
+/// 1. 裁掉句首/句尾多余静音（句间停顿更短）；
+/// 2. 峰值归一化到接近满幅（解决 Kokoro 合成振幅偏小、音量听感低的问题）；
+/// 3. 编码为 16-bit 单声道 PCM WAV。
+enum OfflineTTSAudioProcessor {
+    static func normalizeAndTrim(samples: [Float], sampleRate: Int) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        let threshold: Float = 0.004
+        var first = 0
+        while first < samples.count, abs(samples[first]) < threshold { first += 1 }
+        guard first < samples.count else { return samples }
+        var last = samples.count - 1
+        while last > first, abs(samples[last]) < threshold { last -= 1 }
+
+        let keepPadding = max(Int(Float(sampleRate) * 0.05), 0) // 头尾各保留 50ms，避免截断辅音
+        let start = max(first - keepPadding, 0)
+        let end = min(last + keepPadding, samples.count - 1)
+        var output = Array(samples[start...end])
+
+        var peak: Float = 0
+        for value in output {
+            let magnitude = abs(value)
+            if magnitude > peak { peak = magnitude }
+        }
+        guard peak > 0.0001 else { return output }
+        // 目标峰值 0.95（约 -0.45 dBFS）；单句最多放大 12 倍（约 +22 dB），避免把底噪一起拉起来。
+        let gain = min(0.95 / peak, 12.0)
+        if gain > 1.02 || gain < 0.98 {
+            for index in output.indices {
+                let scaled = output[index] * gain
+                output[index] = max(-1.0, min(1.0, scaled))
+            }
+        }
+        return output
+    }
+
+    static func wavData(samples: [Float], sampleRate: Int) -> Data {
+        let processed = normalizeAndTrim(samples: samples, sampleRate: sampleRate)
+        guard !processed.isEmpty else { return Data() }
+        let channelCount: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let dataBytes = UInt32(processed.count * 2)
+        var data = Data(capacity: 44 + Int(dataBytes))
+
+        data.append(contentsOf: Array("RIFF".utf8))
+        appendLE(&data, UInt32(36) + dataBytes)
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8))
+        appendLE(&data, UInt32(16))
+        appendLE(&data, UInt16(1)) // PCM
+        appendLE(&data, channelCount)
+        appendLE(&data, UInt32(sampleRate))
+        appendLE(&data, UInt32(sampleRate) * UInt32(channelCount) * UInt32(bitsPerSample / 8))
+        appendLE(&data, channelCount * (bitsPerSample / 8))
+        appendLE(&data, bitsPerSample)
+        data.append(contentsOf: Array("data".utf8))
+        appendLE(&data, dataBytes)
+
+        var pcm = [UInt8](repeating: 0, count: Int(dataBytes))
+        for (index, sample) in processed.enumerated() {
+            let clamped = max(-1.0, min(1.0, sample))
+            let value = Int16(clamped * 32_767.0)
+            let bits = UInt16(bitPattern: value).littleEndian
+            pcm[index * 2] = UInt8(truncatingIfNeeded: bits)
+            pcm[index * 2 + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+        }
+        data.append(contentsOf: pcm)
+        return data
+    }
+
+    private static func appendLE<T: FixedWidthInteger>(_ data: inout Data, _ value: T) {
+        var little = value.littleEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
 }
 
 /// 串行队列 + 模型实例的持有者，保证 generate 不在主线程、且不并发访问 wrapper。
@@ -372,6 +457,18 @@ private final class OfflineTTSHolder: @unchecked Sendable {
         }
     }
 
+    func preload(installation: OfflineTTSInstallation) {
+        queue.async { [self] in
+            guard engine == nil || loadedDirectory != installation.directory else { return }
+            do {
+                engine = try OfflineTTSEngine(installation: installation)
+                loadedDirectory = installation.directory
+            } catch {
+                // 加载失败交给后续 generate 抛错，界面会显示原因。
+            }
+        }
+    }
+
     func unload() {
         queue.async { [self] in
             engine = nil
@@ -397,6 +494,12 @@ actor OfflineTTSService {
     static func speed(forSpeechRate rate: Int) -> Float {
         let clamped = Float(min(max(rate, 0), 45))
         return min(max(0.55 + 0.032 * clamped, 0.5), 2.0)
+    }
+
+    /// 提前在后台加载模型，避免用户点下朗读后第一句要等模型读盘。
+    nonisolated func warmUp() {
+        guard let installation = OfflineTTSLocator.locate() else { return }
+        holder.preload(installation: installation)
     }
 
     /// 合成一句话，返回 WAV 数据。命中缓存时不加载模型。
@@ -475,7 +578,7 @@ actor OfflineTTSService {
     }
 
     private static func cacheKey(text: String, sid: Int, speed: Float, model: String) -> String {
-        let input = "kokoro|\(model)|\(sid)|\(String(format: "%.2f", speed))|\(text)"
+        let input = "kokoro-v2-normalized|\(model)|\(sid)|\(String(format: "%.2f", speed))|\(text)"
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
