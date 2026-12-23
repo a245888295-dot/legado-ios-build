@@ -70,8 +70,9 @@ jobs:
           curl -fL --retry 3 --retry-delay 5 -o /tmp/kokoro.tar.bz2 \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2
           tar xjf /tmp/kokoro.tar.bz2 -C /tmp
-          MODEL_DIR=$(find /tmp -maxdepth 3 -type f \( -name 'model.int8.onnx' -o -name 'model.onnx' \) -print -quit | xargs -r dirname)
-          test -n "$MODEL_DIR"
+          MODEL_PATH=$(find /tmp -maxdepth 3 -type f \( -name 'model.int8.onnx' -o -name 'model.onnx' \) | head -1)
+          test -n "$MODEL_PATH"
+          MODEL_DIR=$(dirname "$MODEL_PATH")
           echo "model dir: $MODEL_DIR"
           rm -rf "$DEST"
           mv "$MODEL_DIR" "$DEST"
