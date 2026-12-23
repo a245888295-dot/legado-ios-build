@@ -44,7 +44,7 @@ struct OfflineTTSView: View {
                 Text("模型完全离线运行，不联网、不消耗流量。首次合成需要把约 150 MB 模型读入内存，之后每句在手机上现算，实测首句约 1～3 秒，后续句子会提前合成。")
             }
 
-            Section("模型文件") {
+            Section {
                 Button {
                     showImporter = true
                 } label: {
@@ -62,6 +62,8 @@ struct OfflineTTSView: View {
                 Link(destination: URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2")!) {
                     Label("下载 kokoro-int8-multi-lang-v1_1（约 147 MB）", systemImage: "arrow.down.circle")
                 }
+            } header: {
+                Text("模型文件")
             } footer: {
                 Text("步骤：在电脑或手机浏览器下载 .tar.bz2 并解压，得到 kokoro-int8-multi-lang-v1_1 文件夹；用 AirDrop 或“文件”App 传到手机；回到这里点“导入模型文件夹”，选中解压出的文件夹即可。")
             }
