@@ -77,7 +77,7 @@ struct OfflineTTSView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text("共 \(OfflineTTSVoiceCatalog.voices.count) 个中文音色（55 女声 / 45 男声），均可点“试听”后再选。")
+                Text("共 \(OfflineTTSVoiceCatalog.voices.count) 个中文音色（\(OfflineTTSVoiceCatalog.femaleVoices.count) 女声 / \(OfflineTTSVoiceCatalog.maleVoices.count) 男声），按女声、男声分组；名字后是音色特点，均可点“试听”后再选。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -245,39 +245,14 @@ struct OfflineTTSVoiceListView: View {
                         .foregroundStyle(.red)
                 }
             }
-            ForEach(OfflineTTSVoiceCatalog.voices) { voice in
-                HStack {
-                    Button {
-                        selectedVoiceID = voice.id
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(voice.friendlyName)
-                                Text("\(voice.gender) · 编号 \(voice.name)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if selectedVoiceID == voice.id {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        audition(voice)
-                    } label: {
-                        if previewingID == voice.id {
-                            ProgressView()
-                        } else {
-                            Text("试听")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(previewingID != nil || !OfflineTTSLocator.isInstalled)
+            Section("女声（\(OfflineTTSVoiceCatalog.femaleVoices.count)）") {
+                ForEach(OfflineTTSVoiceCatalog.femaleVoices) { voice in
+                    voiceRow(voice)
+                }
+            }
+            Section("男声（\(OfflineTTSVoiceCatalog.maleVoices.count)）") {
+                ForEach(OfflineTTSVoiceCatalog.maleVoices) { voice in
+                    voiceRow(voice)
                 }
             }
         }
@@ -287,6 +262,43 @@ struct OfflineTTSVoiceListView: View {
             previewTask?.cancel()
             player?.stop()
             player = nil
+        }
+    }
+
+    @ViewBuilder
+    private func voiceRow(_ voice: OfflineTTSVoice) -> some View {
+        HStack {
+            Button {
+                selectedVoiceID = voice.id
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(voice.friendlyName)
+                        Text("编号 \(voice.name)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if selectedVoiceID == voice.id {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(.tint)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                audition(voice)
+            } label: {
+                if previewingID == voice.id {
+                    ProgressView()
+                } else {
+                    Text("试听")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(previewingID != nil || !OfflineTTSLocator.isInstalled)
         }
     }
 
