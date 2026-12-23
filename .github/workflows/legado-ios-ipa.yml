@@ -105,7 +105,7 @@ jobs:
           rm -rf dist && mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ inputs.build_number }}" dist/Payload/Legado.app/Info.plist || true
-          brew install ldid >/dev/null 2>&1 || true
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ldid >/dev/null 2>&1 || true
           # Intel 镜像的 brew 前缀是 /usr/local，Apple Silicon 是 /opt/homebrew
           LDID=$(command -v ldid || true)
           [ -x "$LDID" ] || LDID=/usr/local/bin/ldid
@@ -113,7 +113,7 @@ jobs:
           echo "ldid: $LDID"
           "$LDID" -S dist/Payload/Legado.app/Legado || true
           find dist/Payload -name '*.dylib' -print0 | while IFS= read -r -d '' f; do "$LDID" -S "$f" || true; done
-          ( cd dist && zip -qry "legado-ios-v0.1.15-build${{ inputs.build_number }}-unsigned.ipa" Payload )
+          ( cd dist && zip -qry -1 "legado-ios-v0.1.15-build${{ inputs.build_number }}-unsigned.ipa" Payload )
           ls -lh dist
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' dist/Payload/Legado.app/Info.plist || true
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Payload/Legado.app/Info.plist || true
@@ -148,7 +148,7 @@ jobs:
       # 顺手发一个 release，ipa 就是原文件，直链点开就能装。
       # 只让性能最好那一台负责上传，避免三台抢同一个 asset。
       - name: Publish IPA release
-        if: success() && matrix.runner == 'macos-15'
+        if: success() && matrix.runner != 'macos-14'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
