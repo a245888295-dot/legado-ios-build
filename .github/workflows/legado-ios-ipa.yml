@@ -58,6 +58,26 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Fetch Kokoro offline model
+        run: |
+          set -euo pipefail
+          DEST=App/Resources/offlineTTS/kokoro-multi-lang-v1_1
+          if [ -f "$DEST/model.int8.onnx" ] || [ -f "$DEST/model.onnx" ]; then
+            echo "model already present"
+            exit 0
+          fi
+          mkdir -p App/Resources/offlineTTS
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/kokoro.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2
+          tar xjf /tmp/kokoro.tar.bz2 -C /tmp
+          MODEL_DIR=$(find /tmp -maxdepth 3 -type f \( -name 'model.int8.onnx' -o -name 'model.onnx' \) -print -quit | xargs -r dirname)
+          test -n "$MODEL_DIR"
+          echo "model dir: $MODEL_DIR"
+          rm -rf "$DEST"
+          mv "$MODEL_DIR" "$DEST"
+          du -sh "$DEST"
+          ls "$DEST" | head -20
+
       - name: Resolve packages
         run: |
           set -o pipefail

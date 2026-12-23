@@ -1518,6 +1518,7 @@ private struct SettingsView: View {
             .accessibilityValue(appearanceTitle)
             .accessibilityIdentifier("profile.appearance")
             settingLink("在线朗读", icon: "waveform") { HttpTTSManagementView() }
+            settingLink("离线朗读（Kokoro）", icon: "speaker.wave.2") { OfflineTTSView() }
             settingLink("书签", icon: "bookmark") { AllBookmarksView() }
             settingLink("阅读记录", icon: "clock", showsSeparator: false) {
                 ReadingHistoryView()

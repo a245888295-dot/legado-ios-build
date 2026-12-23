@@ -110,6 +110,7 @@ struct ReaderView: View {
     @AppStorage("ttsSpeechRate") private var ttsSpeechRate = 5
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("systemTtsVoice") private var systemTTSVoice = ""
+    @AppStorage("offlineTtsVoice") private var offlineTTSVoice = OfflineTTSVoiceCatalog.defaultVoiceID
     @AppStorage("readAloudByPage") private var readAloudByPage = false
     @AppStorage("streamReadAloudAudio") private var streamReadAloudAudio = true
     @AppStorage("readAloudWakeLock") private var readAloudWakeLock = false
@@ -1771,6 +1772,8 @@ struct ReaderView: View {
             configureSpeech()
             if let engine = selectedHTTPEngine {
                 speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
+            } else if usesOfflineEngine {
+                speech.pauseOrResumeOffline(text: model.content, continuesAcrossChapters: true)
             } else {
                 speech.pauseOrResume(text: model.content, continuesAcrossChapters: true)
             }
@@ -1841,6 +1844,7 @@ struct ReaderView: View {
                 Section("朗读") {
                     Picker("全局朗读引擎", selection: $appTTSEngine) {
                         Text("系统 TTS").tag("")
+                        Text("离线引擎（Kokoro）").tag(Self.offlineEngineTag)
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
@@ -1848,15 +1852,34 @@ struct ReaderView: View {
                     Picker("本书朗读引擎", selection: bookTTSEngineBinding) {
                         Text("跟随全局").tag("__global__")
                         Text("系统 TTS").tag("")
+                        Text("离线引擎（Kokoro）").tag(Self.offlineEngineTag)
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
                     }
-                    Picker("系统声音", selection: $systemTTSVoice) {
-                        Text("系统默认中文声音").tag("")
-                        ForEach(systemTTSVoices, id: \.identifier) { voice in
-                            Text("\(voice.name)（\(voice.language)）").tag(voice.identifier)
+                    NavigationLink(destination: OfflineTTSView()) {
+                        HStack {
+                            Text("离线引擎设置")
+                            Spacer()
+                            Text(offlineTTSEngineSummary)
+                                .foregroundStyle(.secondary)
                         }
+                    }
+                    if usesOfflineEngine && !OfflineTTSLocator.isInstalled {
+                        Text("尚未导入 Kokoro 模型，离线朗读暂时无法出声。点上面“离线引擎设置”导入模型文件夹。")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    Picker("系统声音", selection: $systemTTSVoice) {
+                        Text("自动选择最佳中文音色").tag("")
+                        ForEach(systemTTSVoices, id: \.identifier) { voice in
+                            Text("\(voice.name)（\(voice.language)）\(qualityLabel(voice.quality))").tag(voice.identifier)
+                        }
+                    }
+                    if !systemTTSVoices.isEmpty && !hasDownloadedHighQualityChineseVoice {
+                        Text("当前只有精简音色，机械感较重。到 设置 → 辅助功能 → 朗读内容 → 声音 → 中文 下载「增强」或「高级」音色，下载后可完全离线使用。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                     Toggle("跟随系统语速", isOn: $ttsFollowSystem)
                     Stepper("朗读语速：\(ttsSpeechRate)", value: $ttsSpeechRate, in: 0...45)
@@ -2273,6 +2296,13 @@ struct ReaderView: View {
                 segmentIndexOffset: start
             )
             prefetchNextChapterSpeech(engine: engine)
+        } else if usesOfflineEngine {
+            speech.speakOffline(
+                text: text,
+                continuesAcrossChapters: true,
+                segmentIndexOffset: start
+            )
+            prefetchNextChapterSpeechOffline()
         } else {
             speech.speak(text, continuesAcrossChapters: true, segmentIndexOffset: start)
         }
@@ -2294,6 +2324,12 @@ struct ReaderView: View {
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
+                text: pageText,
+                continuesAcrossChapters: true,
+                segmentIndexOffset: 0
+            )
+        } else if usesOfflineEngine {
+            speech.speakOffline(
                 text: pageText,
                 continuesAcrossChapters: true,
                 segmentIndexOffset: 0
@@ -2333,6 +2369,22 @@ struct ReaderView: View {
                speechGeneration == speechStartGeneration,
                bookURL == model.book.bookUrl, chapterIndex == model.currentIndex else { return }
             speech.prefetchHTTP(engine: engine, text: content, limit: 10)
+        }
+    }
+
+    private func prefetchNextChapterSpeechOffline() {
+        let generation = model.chapterLoadGeneration
+        let speechGeneration = speechStartGeneration
+        let bookURL = model.book.bookUrl
+        let chapterIndex = model.currentIndex
+        Task {
+            guard let content = await model.nextSpeechContent(
+                rules: model.usesReplaceRules ? replaceRules.rules : []
+            ), usesOfflineEngine,
+               generation == model.chapterLoadGeneration,
+               speechGeneration == speechStartGeneration,
+               bookURL == model.book.bookUrl, chapterIndex == model.currentIndex else { return }
+            speech.prefetchOffline(text: content, limit: 4)
         }
     }
 
@@ -2394,7 +2446,8 @@ struct ReaderView: View {
             mediaButtonPerNext: mediaButtonPerNext,
             bookName: model.book.name,
             chapterTitle: model.title,
-            author: model.book.author
+            author: model.book.author,
+            offlineVoiceID: offlineTTSVoice
         )
     }
 
@@ -2413,10 +2466,40 @@ struct ReaderView: View {
         return httpTTSEngines.first { $0.id == id }
     }
 
+    /// 离线引擎（Kokoro）在 ttsEngine 字段中的保留值。
+    private static let offlineEngineTag = "__offline__"
+
+    private var usesOfflineEngine: Bool {
+        (model.book.readConfig?.ttsEngine ?? appTTSEngine) == Self.offlineEngineTag
+    }
+
+    private var offlineTTSEngineSummary: String {
+        let voice = OfflineTTSVoiceCatalog.voice(for: offlineTTSVoice) ?? OfflineTTSVoiceCatalog.defaultVoice
+        return OfflineTTSLocator.isInstalled ? "已安装 · \(voice.name)" : "未安装模型"
+    }
+
     private var systemTTSVoices: [AVSpeechSynthesisVoice] {
         AVSpeechSynthesisVoice.speechVoices()
             .filter { $0.language.hasPrefix("zh") }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .sorted { lhs, rhs in
+                if lhs.quality.rawValue != rhs.quality.rawValue {
+                    return lhs.quality.rawValue > rhs.quality.rawValue
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    /// 是否已安装「增强」或「高级」质量的中文音色（需要在系统设置里手动下载）。
+    private var hasDownloadedHighQualityChineseVoice: Bool {
+        systemTTSVoices.contains { $0.quality != .default }
+    }
+
+    private func qualityLabel(_ quality: AVSpeechSynthesisVoiceQuality) -> String {
+        switch quality {
+        case .premium: return " · 高级"
+        case .enhanced: return " · 增强"
+        default: return " · 精简"
+        }
     }
 
     private var bookTTSEngineBinding: Binding<String> {
@@ -2455,7 +2538,7 @@ struct ReaderView: View {
             try? await repository.saveHttpTTS(values)
         }
         httpTTSEngines = values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        if !appTTSEngine.isEmpty, selectedHTTPEngine == nil { appTTSEngine = "" }
+        if !appTTSEngine.isEmpty, appTTSEngine != Self.offlineEngineTag, selectedHTTPEngine == nil { appTTSEngine = "" }
     }
 }
 

@@ -54,7 +54,11 @@
 		A1000000000000000000001C /* TxtTocRuleManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* TxtTocRuleManagementView.swift */; };
 		A1000000000000000000001D /* txtTocRule.json in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000024 /* txtTocRule.json */; };
 		A1000000000000000000001E /* httpTTS.json in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000025 /* httpTTS.json */; };
+		A100000000000000000000C3 /* offlineTTS in Resources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000C3 /* offlineTTS */; };
 		A1000000000000000000001F /* HttpTTSManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000026 /* HttpTTSManagementView.swift */; };
+		A100000000000000000000C1 /* OfflineTTSService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000C1 /* OfflineTTSService.swift */; };
+		A100000000000000000000C2 /* OfflineTTSView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000C2 /* OfflineTTSView.swift */; };
+		F10000000000000000000010 /* sherpa-onnx in Frameworks */ = {isa = PBXBuildFile; productRef = F20000000000000000000010 /* sherpa-onnx */; };
 		A10000000000000000000020 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000027 /* Assets.xcassets */; };
 		C10000000000000000000001 /* BookSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000001 /* BookSource.swift */; };
 		C10000000000000000000002 /* BookSourceRules.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000002 /* BookSourceRules.swift */; };
@@ -190,7 +194,10 @@
 		A20000000000000000000023 /* TxtTocRuleManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TxtTocRuleManagementView.swift; sourceTree = "<group>"; };
 		A20000000000000000000024 /* txtTocRule.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = txtTocRule.json; path = App/Resources/txtTocRule.json; sourceTree = "<group>"; };
 		A20000000000000000000025 /* httpTTS.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = httpTTS.json; path = App/Resources/httpTTS.json; sourceTree = "<group>"; };
+		A200000000000000000000C3 /* offlineTTS */ = {isa = PBXFileReference; lastKnownFileType = folder; name = offlineTTS; path = App/Resources/offlineTTS; sourceTree = "<group>"; };
 		A20000000000000000000026 /* HttpTTSManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HttpTTSManagementView.swift; sourceTree = "<group>"; };
+		A200000000000000000000C1 /* OfflineTTSService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineTTSService.swift; sourceTree = "<group>"; };
+		A200000000000000000000C2 /* OfflineTTSView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineTTSView.swift; sourceTree = "<group>"; };
 		A20000000000000000000027 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C20000000000000000000001 /* BookSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSource.swift; sourceTree = "<group>"; };
 		C20000000000000000000002 /* BookSourceRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceRules.swift; sourceTree = "<group>"; };
@@ -286,6 +293,7 @@
 				F10000000000000000000002 /* Kanna in Frameworks */,
 				F10000000000000000000003 /* ZIPFoundation in Frameworks */,
                 F10000000000000000000006 /* ReadiumNavigator in Frameworks */,
+                F10000000000000000000010 /* sherpa-onnx in Frameworks */,
                 F10000000000000000000005 /* ReadiumStreamer in Frameworks */,
                 F10000000000000000000004 /* ReadiumShared in Frameworks */,
 			);
@@ -314,6 +322,7 @@
 				C30000000000000000000001 /* LegadoCore */,
 				A20000000000000000000024 /* txtTocRule.json */,
 				A20000000000000000000025 /* httpTTS.json */,
+				A200000000000000000000C3 /* offlineTTS */,
 				D40000000000000000000002 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -429,6 +438,8 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000026 /* HttpTTSManagementView.swift */,
+				A200000000000000000000C1 /* OfflineTTSService.swift */,
+				A200000000000000000000C2 /* OfflineTTSView.swift */,
 			);
 			path = Features/TTS;
 			sourceTree = "<group>";
@@ -667,6 +678,7 @@
 				F20000000000000000000002 /* Kanna */,
 				F20000000000000000000003 /* ZIPFoundation */,
                 F20000000000000000000006 /* ReadiumNavigator */,
+                F20000000000000000000010 /* sherpa-onnx */,
                 F20000000000000000000005 /* ReadiumStreamer */,
                 F20000000000000000000004 /* ReadiumShared */,
 			);
@@ -708,6 +720,7 @@
 				F30000000000000000000002 /* XCRemoteSwiftPackageReference "Kanna" */,
 				F30000000000000000000003 /* ZIPFoundation */,
                 F30000000000000000000004 /* Readium */,
+				F30000000000000000000010 /* XCRemoteSwiftPackageReference "sherpa-onnx" */,
 			);
 			productRefGroup = D40000000000000000000002 /* Products */;
 			projectDirPath = "";
@@ -729,6 +742,7 @@
 				EB1000000000000000000002 /* ZIPFoundation-LICENSE.txt in Resources */,
                 ED1000000000000000000002 /* Readium-LICENSE.txt in Resources */,
 				A1000000000000000000001E /* httpTTS.json in Resources */,
+				A100000000000000000000C3 /* offlineTTS in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -802,6 +816,8 @@
 				F91000000000000000000001 /* RuleSubscriptionModel.swift in Sources */,
 				A1000000000000000000001C /* TxtTocRuleManagementView.swift in Sources */,
 				A1000000000000000000001F /* HttpTTSManagementView.swift in Sources */,
+				A100000000000000000000C1 /* OfflineTTSService.swift in Sources */,
+				A100000000000000000000C2 /* OfflineTTSView.swift in Sources */,
 				C10000000000000000000001 /* BookSource.swift in Sources */,
 				C10000000000000000000002 /* BookSourceRules.swift in Sources */,
 				C10000000000000000000003 /* LibraryModels.swift in Sources */,
@@ -1003,6 +1019,11 @@
             repositoryURL = "https://github.com/readium/swift-toolkit.git";
             requirement = { kind = exactVersion; version = 3.8.0; };
         };
+		F30000000000000000000010 /* XCRemoteSwiftPackageReference "sherpa-onnx" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/k2-fsa/sherpa-onnx.git";
+			requirement = { kind = exactVersion; version = 2.0.4; };
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1035,6 +1056,11 @@
             isa = XCSwiftPackageProductDependency;
             package = F30000000000000000000004 /* Readium */;
             productName = ReadiumNavigator;
+        };
+        F20000000000000000000010 /* sherpa-onnx */ = {
+            isa = XCSwiftPackageProductDependency;
+            package = F30000000000000000000010 /* XCRemoteSwiftPackageReference "sherpa-onnx" */;
+            productName = "sherpa-onnx";
         };
 /* End XCSwiftPackageProductDependency section */
 	};
