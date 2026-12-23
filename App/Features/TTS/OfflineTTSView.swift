@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 struct OfflineTTSView: View {
     @AppStorage("offlineTTSVoice") private var selectedVoiceID = OfflineTTSVoiceCatalog.defaultVoiceID
     @State private var isInstalled = OfflineTTSLocator.isInstalled
+    @State private var isBundled = OfflineTTSLocator.hasBundledModel
+    @State private var hasImported = OfflineTTSLocator.hasImportedModel
     @State private var installedPath = OfflineTTSLocator.locate()?.directory.path ?? ""
     @State private var cacheBytes: Int64 = 0
     @State private var showImporter = false
@@ -23,14 +25,18 @@ struct OfflineTTSView: View {
                 HStack {
                     Text("模型状态")
                     Spacer()
-                    Text(isInstalled ? "已安装" : "未安装")
+                    Text(isInstalled ? (hasImported ? "已安装（手动导入）" : "已内置，可直接使用") : "未安装")
                         .foregroundStyle(isInstalled ? .green : .orange)
                 }
-                if isInstalled {
+                if hasImported {
                     Text(installedPath)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                } else if isBundled {
+                    Text("模型随安装包内置，不占用额外存储，无需下载或导入。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 if isImporting {
                     HStack(spacing: 8) {
@@ -41,31 +47,43 @@ struct OfflineTTSView: View {
             } header: {
                 Text("Kokoro 离线引擎")
             } footer: {
-                Text("模型完全离线运行，不联网、不消耗流量。首次合成需要把约 150 MB 模型读入内存，之后每句在手机上现算，实测首句约 1～3 秒，后续句子会提前合成。")
+                Text("模型完全离线运行，不联网、不消耗流量。已内置模型时可直接使用；进入阅读页会提前把模型读入内存，首次朗读只需等首句合成（通常不到 1 秒）。")
             }
 
             Section {
-                Button {
-                    showImporter = true
-                } label: {
-                    Label("导入模型文件夹…", systemImage: "folder.badge.plus")
-                }
-                .disabled(isImporting)
-                if isInstalled {
-                    Button(role: .destructive) {
-                        removeInstalledModel()
+                if isBundled && !hasImported {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Text("使用 App 内置模型，无需下载或导入")
+                    }
+                } else {
+                    Button {
+                        showImporter = true
                     } label: {
-                        Label("移除已导入的模型", systemImage: "trash")
+                        Label("导入模型文件夹…", systemImage: "folder.badge.plus")
                     }
                     .disabled(isImporting)
-                }
-                Link(destination: URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2")!) {
-                    Label("下载 kokoro-int8-multi-lang-v1_1（约 147 MB）", systemImage: "arrow.down.circle")
+                    if hasImported {
+                        Button(role: .destructive) {
+                            removeInstalledModel()
+                        } label: {
+                            Label("移除已导入的模型", systemImage: "trash")
+                        }
+                        .disabled(isImporting)
+                    }
+                    if !isBundled {
+                        Link(destination: URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2")!) {
+                            Label("下载 kokoro-int8-multi-lang-v1_1（约 147 MB）", systemImage: "arrow.down.circle")
+                        }
+                    }
                 }
             } header: {
                 Text("模型文件")
             } footer: {
-                Text("步骤：在电脑或手机浏览器下载 .tar.bz2 并解压，得到 kokoro-int8-multi-lang-v1_1 文件夹；用 AirDrop 或“文件”App 传到手机；回到这里点“导入模型文件夹”，选中解压出的文件夹即可。")
+                if !isBundled || hasImported {
+                    Text("手动导入的模型会覆盖内置模型。步骤：下载 .tar.bz2 并解压出 kokoro-int8-multi-lang-v1_1 文件夹，传到手机后点“导入模型文件夹”选中它即可。")
+                }
             }
 
             Section("发音音色") {
@@ -138,6 +156,8 @@ struct OfflineTTSView: View {
     private func refreshState() {
         let installation = OfflineTTSLocator.locate()
         isInstalled = installation != nil
+        isBundled = OfflineTTSLocator.hasBundledModel
+        hasImported = OfflineTTSLocator.hasImportedModel
         installedPath = installation?.directory.path ?? ""
         if OfflineTTSVoiceCatalog.voice(for: selectedVoiceID) == nil {
             selectedVoiceID = OfflineTTSVoiceCatalog.defaultVoiceID

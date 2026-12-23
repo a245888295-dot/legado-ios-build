@@ -245,6 +245,30 @@ enum OfflineTTSLocator {
 
     static var isInstalled: Bool { locate() != nil }
 
+    /// 手动导入到 Application Support 的那份（如果有）。
+    static var importedInstallation: OfflineTTSInstallation? {
+        installation(in: importDirectory)
+    }
+
+    /// App 包内置的那份（随 IPA 自带）。
+    static var bundledInstallation: OfflineTTSInstallation? {
+        guard let resourceURL = Bundle.main.resourceURL else { return nil }
+        let offlineRoot = resourceURL.appendingPathComponent("offlineTTS", isDirectory: true)
+        var directories: [URL] = [
+            offlineRoot.appendingPathComponent(modelFolderName, isDirectory: true)
+        ]
+        directories.append(contentsOf: subdirectories(of: offlineRoot))
+        directories.append(offlineRoot)
+        directories.append(resourceURL.appendingPathComponent(modelFolderName, isDirectory: true))
+        for directory in directories {
+            if let value = installation(in: directory) { return value }
+        }
+        return nil
+    }
+
+    static var hasBundledModel: Bool { bundledInstallation != nil }
+    static var hasImportedModel: Bool { importedInstallation != nil }
+
     static func installation(in directory: URL) -> OfflineTTSInstallation? {
         let manager = FileManager.default
         var isDirectory: ObjCBool = false
@@ -457,6 +481,8 @@ enum OfflineTTSAudioProcessor {
         let end = min(last + keepPadding, samples.count - 1)
         var output = Array(samples[start...end])
 
+        output = enhanceClarity(output, sampleRate: sampleRate)
+
         var peak: Float = 0
         for value in output {
             let magnitude = abs(value)
@@ -472,6 +498,80 @@ enum OfflineTTSAudioProcessor {
             }
         }
         return output
+    }
+
+    /// 轻度人声后处理：高通去低频轰鸣/底噪，削一点 320Hz 的闷感，提 3kHz 清晰度和 6kHz 空气感。
+    /// 对应安卓搜狗那类引擎“后期调过”的听感，整体提升很小，不改变音色。
+    static func enhanceClarity(_ samples: [Float], sampleRate: Int) -> [Float] {
+        guard samples.count > 64, sampleRate > 0 else { return samples }
+        let filters: [Biquad] = [
+            Biquad.highPass(frequency: 70, q: 0.707, sampleRate: Double(sampleRate)),
+            Biquad.peaking(frequency: 320, q: 1.0, gainDB: -1.2, sampleRate: Double(sampleRate)),
+            Biquad.peaking(frequency: 3_200, q: 0.9, gainDB: 3.0, sampleRate: Double(sampleRate)),
+            Biquad.highShelf(frequency: 6_000, gainDB: 2.0, sampleRate: Double(sampleRate))
+        ]
+        var output = samples
+        for filter in filters {
+            var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+            for index in output.indices {
+                let x = Double(output[index])
+                let y = filter.b0 * x + filter.b1 * x1 + filter.b2 * x2 - filter.a1 * y1 - filter.a2 * y2
+                x2 = x1; x1 = x
+                y2 = y1; y1 = y
+                output[index] = Float(y)
+            }
+        }
+        return output
+    }
+
+    private struct Biquad {
+        let b0: Double, b1: Double, b2: Double, a1: Double, a2: Double
+
+        static func highPass(frequency: Double, q: Double, sampleRate: Double) -> Biquad {
+            let w0 = 2 * Double.pi * frequency / sampleRate
+            let alpha = sin(w0) / (2 * q)
+            let cosw0 = cos(w0)
+            let a0 = 1 + alpha
+            return Biquad(
+                b0: ((1 + cosw0) / 2) / a0,
+                b1: (-(1 + cosw0)) / a0,
+                b2: ((1 + cosw0) / 2) / a0,
+                a1: (-2 * cosw0) / a0,
+                a2: (1 - alpha) / a0
+            )
+        }
+
+        static func peaking(frequency: Double, q: Double, gainDB: Double, sampleRate: Double) -> Biquad {
+            let A = pow(10, gainDB / 40)
+            let w0 = 2 * Double.pi * frequency / sampleRate
+            let alpha = sin(w0) / (2 * q)
+            let cosw0 = cos(w0)
+            let a0 = 1 + alpha / A
+            return Biquad(
+                b0: (1 + alpha * A) / a0,
+                b1: (-2 * cosw0) / a0,
+                b2: (1 - alpha * A) / a0,
+                a1: (-2 * cosw0) / a0,
+                a2: (1 - alpha / A) / a0
+            )
+        }
+
+        static func highShelf(frequency: Double, gainDB: Double, sampleRate: Double) -> Biquad {
+            let A = pow(10, gainDB / 40)
+            let w0 = 2 * Double.pi * frequency / sampleRate
+            let cosw0 = cos(w0)
+            let sinw0 = sin(w0)
+            let alpha = sinw0 / 2 * sqrt(2.0)
+            let beta = 2 * sqrt(A) * alpha
+            let a0 = (A + 1) - (A - 1) * cosw0 + beta
+            return Biquad(
+                b0: (A * ((A + 1) + (A - 1) * cosw0 + beta)) / a0,
+                b1: (-2 * A * ((A - 1) + (A + 1) * cosw0)) / a0,
+                b2: (A * ((A + 1) + (A - 1) * cosw0 - beta)) / a0,
+                a1: (2 * ((A - 1) - (A + 1) * cosw0)) / a0,
+                a2: ((A + 1) - (A - 1) * cosw0 - beta) / a0
+            )
+        }
     }
 
     static func wavData(samples: [Float], sampleRate: Int) -> Data {
@@ -656,14 +756,14 @@ actor OfflineTTSService {
     private func scheduleIdleUnload() {
         idleUnloadTask?.cancel()
         idleUnloadTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 120_000_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000_000)
             guard !Task.isCancelled else { return }
             await self?.unload()
         }
     }
 
     private static func cacheKey(text: String, sid: Int, speed: Float, model: String) -> String {
-        let input = "kokoro-v2-normalized|\(model)|\(sid)|\(String(format: "%.2f", speed))|\(text)"
+        let input = "kokoro-v3-enhanced|\(model)|\(sid)|\(String(format: "%.2f", speed))|\(text)"
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

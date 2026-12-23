@@ -490,14 +490,37 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 buffer = ""
             }
             for sentence in Self.sentences(in: paragraph) {
-                // 第一句短一些（≤24 字），出声更快；之后 44 字左右一段，减少切段次数。
-                let limit = chunks.isEmpty && buffer.isEmpty ? 24 : 44
+                // 第一句尽量短（≤16 字），让首声尽快出来；之后 44 字左右一段，减少切段次数。
+                let isFirstChunk = chunks.isEmpty && buffer.isEmpty
+                let limit = isFirstChunk ? 16 : 44
                 if buffer.count + sentence.count <= limit {
                     buffer += sentence
                     continue
                 }
                 flush()
-                if sentence.count <= 80 {
+                if isFirstChunk && sentence.count > limit {
+                    // 只把开头切出一小段用于快速出声，剩下的文字仍按正常长度合并，避免整段被切碎。
+                    let characters = Array(sentence)
+                    var cutIndex = min(16, characters.count)
+                    let breakMarks: Set<Character> = ["，", ",", "、", "：", ":"]
+                    if let mark = characters[0..<cutIndex].lastIndex(where: { breakMarks.contains($0) }) {
+                        cutIndex = mark + 1
+                    }
+                    let head = String(characters[0..<cutIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !head.isEmpty {
+                        chunks.append(head)
+                        owners.append(paragraphIndex)
+                    }
+                    let rest = String(characters[cutIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if rest.count <= 80 {
+                        buffer = rest
+                    } else {
+                        for piece in Self.splitLongSentence(rest, limit: 60) {
+                            chunks.append(piece)
+                            owners.append(paragraphIndex)
+                        }
+                    }
+                } else if sentence.count <= 80 {
                     buffer = sentence
                 } else {
                     for piece in Self.splitLongSentence(sentence, limit: 60) {

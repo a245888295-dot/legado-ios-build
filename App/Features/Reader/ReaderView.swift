@@ -268,6 +268,10 @@ struct ReaderView: View {
             backgroundImage = ReaderBackgroundStore.load()
             ReaderScreenOrientation.apply(screenOrientation)
             Task { await loadHTTPEngines() }
+            if usesOfflineEngine, OfflineTTSLocator.isInstalled {
+                // 进阅读页就先把离线模型读进内存，点朗读时只剩首句合成，不再等模型加载。
+                OfflineTTSService.shared.warmUp()
+            }
             if ProcessInfo.processInfo.arguments.contains("-uiDemoBookmarks") {
                 showsBookmarks = true
             }
