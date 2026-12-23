@@ -69,8 +69,10 @@ jobs:
           mkdir -p App/Resources/offlineTTS
           curl -fL --retry 3 --retry-delay 5 -o /tmp/kokoro.tar.bz2 \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2
-          tar xjf /tmp/kokoro.tar.bz2 -C /tmp
-          MODEL_PATH=$(find /tmp -maxdepth 3 -type f \( -name 'model.int8.onnx' -o -name 'model.onnx' \) | head -1)
+          # macOS 的 /tmp 是符号链接，find 不会跟进去，所以先解到 mktemp 目录
+          WORK=$(mktemp -d)
+          tar xjf /tmp/kokoro.tar.bz2 -C "$WORK"
+          MODEL_PATH=$(find "$WORK" -type f \( -name 'model.int8.onnx' -o -name 'model.onnx' \) | head -1)
           test -n "$MODEL_PATH"
           MODEL_DIR=$(dirname "$MODEL_PATH")
           echo "model dir: $MODEL_DIR"
