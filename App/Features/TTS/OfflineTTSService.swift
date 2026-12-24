@@ -410,8 +410,8 @@ final class OfflineTTSEngine {
     init(installation: OfflineTTSInstallation) throws {
         let lexicon = installation.lexicons.map(\.path).joined(separator: ",")
         let rules = installation.ruleFSTs.map(\.path).joined(separator: ",")
-        // 合成是纯 CPU 计算，尽量用满可用核心（上限 6 防止低端机过度发热）。
-        let threads = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 6))
+        // 合成是纯 CPU 计算；int8 模型在 2~4 线程最稳，线程开太多（含小核）反而更慢更热。
+        let threads = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 4))
         let kokoro = sherpaOnnxOfflineTtsKokoroModelConfig(
             model: installation.model.path,
             voices: installation.voices.path,
@@ -439,15 +439,45 @@ final class OfflineTTSEngine {
 
     var sampleRate: Int { Int(wrapper.sampleRate) }
 
-    /// 同步合成并返回 WAV 数据。直接取浮点采样裁静音、做音量归一化后编码为 16-bit PCM，
-    /// 不再落临时文件。
+    /// 同步合成并返回 WAV 数据。直接取浮点采样做去噪、裁静音、归一化后编码为 16-bit PCM。
+    /// int8 模型在 ARM 上偶发整段被打到 ±1.0 的“削顶垃圾”（sherpa-onnx#3754），
+    /// 这里检测到异常就重试，最多 3 次，避免把爆音播给用户。
     func wav(text: String, sid: Int, speed: Float) throws -> Data {
-        let audio = wrapper.generate(text: text, sid: sid, speed: speed)
-        guard audio.n > 0 else { throw OfflineTTSError.emptyAudio }
-        let samples = audio.samples
-        guard !samples.isEmpty else { throw OfflineTTSError.emptyAudio }
-        let rate = Int(audio.sampleRate)
-        return OfflineTTSAudioProcessor.wavData(samples: samples, sampleRate: rate > 0 ? rate : 24_000)
+        var lastError: Error = OfflineTTSError.emptyAudio
+        for _ in 0..<3 {
+            let audio = wrapper.generate(text: text, sid: sid, speed: speed)
+            guard audio.n > 0 else {
+                lastError = OfflineTTSError.emptyAudio
+                continue
+            }
+            let samples = audio.samples
+            guard !samples.isEmpty else {
+                lastError = OfflineTTSError.emptyAudio
+                continue
+            }
+            guard Self.isPlausible(samples) else {
+                lastError = OfflineTTSError.emptyAudio
+                continue
+            }
+            let rate = Int(audio.sampleRate)
+            return OfflineTTSAudioProcessor.wavData(samples: samples, sampleRate: rate > 0 ? rate : 24_000)
+        }
+        throw lastError
+    }
+
+    /// 排除整段为 0、非有限值、或大面积贴近 ±1.0 的异常输出。
+    private static func isPlausible(_ samples: [Float]) -> Bool {
+        guard !samples.isEmpty else { return false }
+        var railed = 0
+        var energy: Double = 0
+        for value in samples {
+            guard value.isFinite else { return false }
+            if abs(value) >= 0.999 { railed += 1 }
+            energy += Double(value) * Double(value)
+        }
+        let rms = sqrt(energy / Double(samples.count))
+        guard rms > 0.0015 else { return false }
+        return Double(railed) / Double(samples.count) < 0.02
     }
     #else
     init(installation: OfflineTTSInstallation) throws {
@@ -469,47 +499,79 @@ final class OfflineTTSEngine {
 enum OfflineTTSAudioProcessor {
     static func normalizeAndTrim(samples: [Float], sampleRate: Int) -> [Float] {
         guard !samples.isEmpty else { return [] }
-        let threshold: Float = 0.004
+        var cleaned = samples.map { $0.isFinite ? $0 : 0 }
+        // 去掉直流偏移（否则会出现“沙沙”底噪与播放起始爆音）。
+        if !cleaned.isEmpty {
+            let mean = cleaned.reduce(0, +) / Float(cleaned.count)
+            if abs(mean) > 0.0005 {
+                for index in cleaned.indices { cleaned[index] -= mean }
+            }
+        }
+
+        let threshold: Float = 0.003
         var first = 0
-        while first < samples.count, abs(samples[first]) < threshold { first += 1 }
-        guard first < samples.count else { return samples }
-        var last = samples.count - 1
-        while last > first, abs(samples[last]) < threshold { last -= 1 }
+        while first < cleaned.count, abs(cleaned[first]) < threshold { first += 1 }
+        guard first < cleaned.count else { return [] }
+        var last = cleaned.count - 1
+        while last > first, abs(cleaned[last]) < threshold { last -= 1 }
 
-        let keepPadding = max(Int(Float(sampleRate) * 0.05), 0) // 头尾各保留 50ms，避免截断辅音
+        let keepPadding = max(Int(Float(sampleRate) * 0.04), 0) // 头尾各保留 40ms，避免截断辅音
         let start = max(first - keepPadding, 0)
-        let end = min(last + keepPadding, samples.count - 1)
-        var output = Array(samples[start...end])
+        let end = min(last + keepPadding, cleaned.count - 1)
+        var output = Array(cleaned[start...end])
 
+        // 轻度人声处理，只削闷感、提一点清晰度；不再抬高 6kHz 以上，避免放大齿音。
         output = enhanceClarity(output, sampleRate: sampleRate)
+        // 去掉 Kokoro int8 在 24kHz 下固有的 4.8kHz / 9.6kHz 高频啸叫（sherpa-onnx#3754 及社区实测）。
+        output = removeInt8Whine(output, sampleRate: sampleRate)
+        applyEdgeFade(&output, sampleRate: sampleRate)
 
         var peak: Float = 0
         for value in output {
             let magnitude = abs(value)
             if magnitude > peak { peak = magnitude }
         }
-        guard peak > 0.0001 else { return output }
-        // 目标峰值 0.95（约 -0.45 dBFS）；单句最多放大 12 倍（约 +22 dB），避免把底噪一起拉起来。
-        let gain = min(0.95 / peak, 12.0)
+        guard peak > 0.0001 else { return [] }
+        // 目标峰值 0.94（约 -0.54 dBFS）；单句最多放大 8 倍（约 +18 dB），避免把残余底噪一起拉起来。
+        let gain = min(0.94 / peak, 8.0)
         if gain > 1.02 || gain < 0.98 {
             for index in output.indices {
-                let scaled = output[index] * gain
-                output[index] = max(-1.0, min(1.0, scaled))
+                output[index] = max(-1.0, min(1.0, output[index] * gain))
             }
         }
         return output
     }
 
-    /// 轻度人声后处理：高通去低频轰鸣/底噪，削一点 320Hz 的闷感，提 3kHz 清晰度和 6kHz 空气感。
-    /// 对应安卓搜狗那类引擎“后期调过”的听感，整体提升很小，不改变音色。
+    /// 轻度人声后处理：高通去低频轰鸣，削一点 300Hz 的闷感，2.6kHz 提一点清晰度。
     static func enhanceClarity(_ samples: [Float], sampleRate: Int) -> [Float] {
         guard samples.count > 64, sampleRate > 0 else { return samples }
         let filters: [Biquad] = [
-            Biquad.highPass(frequency: 70, q: 0.707, sampleRate: Double(sampleRate)),
-            Biquad.peaking(frequency: 320, q: 1.0, gainDB: -1.2, sampleRate: Double(sampleRate)),
-            Biquad.peaking(frequency: 3_200, q: 0.9, gainDB: 3.0, sampleRate: Double(sampleRate)),
-            Biquad.highShelf(frequency: 6_000, gainDB: 2.0, sampleRate: Double(sampleRate))
+            Biquad.highPass(frequency: 65, q: 0.707, sampleRate: Double(sampleRate)),
+            Biquad.peaking(frequency: 300, q: 1.0, gainDB: -1.0, sampleRate: Double(sampleRate)),
+            Biquad.peaking(frequency: 2_600, q: 0.8, gainDB: 1.2, sampleRate: Double(sampleRate))
         ]
+        return apply(filters, to: samples)
+    }
+
+    /// Kokoro int8 输出在 fs/5 与 2·fs/5（24kHz 时为 4.8k / 9.6k）有稳定的窄带啸叫，
+    /// 用高 Q 陷波各做两遍，把这两个频点压到背景以下，其余频谱几乎不变。
+    static func removeInt8Whine(_ samples: [Float], sampleRate: Int) -> [Float] {
+        guard samples.count > 64, sampleRate > 0 else { return samples }
+        let rate = Double(sampleRate)
+        let tones = [rate / 5.0, rate * 2.0 / 5.0].filter { $0 > 40 && $0 < rate / 2.0 - 100 }
+        guard !tones.isEmpty else { return samples }
+        var filters: [Biquad] = []
+        for tone in tones {
+            let notch = Biquad.notch(frequency: tone, q: 60, sampleRate: rate)
+            // 三遍高 Q 陷波：4.8k / 9.6k 各压 40dB 以上，保证啸叫落到背景以下。
+            filters.append(notch)
+            filters.append(notch)
+            filters.append(notch)
+        }
+        return apply(filters, to: samples)
+    }
+
+    private static func apply(_ filters: [Biquad], to samples: [Float]) -> [Float] {
         var output = samples
         for filter in filters {
             var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
@@ -522,6 +584,18 @@ enum OfflineTTSAudioProcessor {
             }
         }
         return output
+    }
+
+    /// 句首/句尾做几毫秒淡入淡出，消除拼接和裁静音带来的“啪”声。
+    private static func applyEdgeFade(_ samples: inout [Float], sampleRate: Int) {
+        guard samples.count > 16, sampleRate > 0 else { return }
+        let fadeCount = min(max(Int(Double(sampleRate) * 0.006), 8), samples.count / 4)
+        guard fadeCount > 0 else { return }
+        for index in 0..<fadeCount {
+            let gain = Float(index) / Float(fadeCount)
+            samples[index] *= gain
+            samples[samples.count - 1 - index] *= gain
+        }
     }
 
     private struct Biquad {
@@ -556,20 +630,17 @@ enum OfflineTTSAudioProcessor {
             )
         }
 
-        static func highShelf(frequency: Double, gainDB: Double, sampleRate: Double) -> Biquad {
-            let A = pow(10, gainDB / 40)
+        static func notch(frequency: Double, q: Double, sampleRate: Double) -> Biquad {
             let w0 = 2 * Double.pi * frequency / sampleRate
+            let alpha = sin(w0) / (2 * q)
             let cosw0 = cos(w0)
-            let sinw0 = sin(w0)
-            let alpha = sinw0 / 2 * sqrt(2.0)
-            let beta = 2 * sqrt(A) * alpha
-            let a0 = (A + 1) - (A - 1) * cosw0 + beta
+            let a0 = 1 + alpha
             return Biquad(
-                b0: (A * ((A + 1) + (A - 1) * cosw0 + beta)) / a0,
-                b1: (-2 * A * ((A - 1) + (A + 1) * cosw0)) / a0,
-                b2: (A * ((A + 1) + (A - 1) * cosw0 - beta)) / a0,
-                a1: (2 * ((A - 1) - (A + 1) * cosw0)) / a0,
-                a2: ((A + 1) - (A - 1) * cosw0 - beta) / a0
+                b0: 1 / a0,
+                b1: (-2 * cosw0) / a0,
+                b2: 1 / a0,
+                a1: (-2 * cosw0) / a0,
+                a2: (1 - alpha) / a0
             )
         }
     }
@@ -763,7 +834,7 @@ actor OfflineTTSService {
     }
 
     private static func cacheKey(text: String, sid: Int, speed: Float, model: String) -> String {
-        let input = "kokoro-v3-enhanced|\(model)|\(sid)|\(String(format: "%.2f", speed))|\(text)"
+        let input = "kokoro-v4-clean|\(model)|\(sid)|\(String(format: "%.2f", speed))|\(text)"
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

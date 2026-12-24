@@ -111,6 +111,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     @Published private(set) var errorMessage: String?
     @Published private(set) var completionCount = 0
     @Published private(set) var currentSegmentIndex = 0
+    /// 离线朗读当前句在章节正文中的 UTF-16 起始位置，用来让页面/文字精确跟随声音。
+    @Published private(set) var currentSpokenOffset = 0
     private let synthesizer = AVSpeechSynthesizer()
     private let httpService = HttpTTSService()
     private var audioPlayer: AVAudioPlayer?
@@ -126,14 +128,16 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var systemSegmentIndex = 0
     private var offlineSegments: [String] = []
     private var offlineParagraphIndex: [Int] = []
+    private var offlineSegmentPositions: [Int] = []
     private var offlineSegmentIndex = 0
     private var offlineActive = false
     private var offlineTask: Task<Void, Never>?
     private var offlinePrefetchTasks: [Task<Void, Never>] = []
     private var offlineVoiceID = OfflineTTSVoiceCatalog.defaultVoiceID
-    private var offlineNextPlayer: AVAudioPlayer?
-    private var offlineNextPlayerIndex = -1
-    private var offlineNextPrepareTask: Task<Void, Never>?
+    /// 下一句提前合成好的数据与它对应的序号（只提前拿数据，不提前创建播放器）。
+    private var offlineNextDataTask: Task<Data, Error>?
+    private var offlineNextSegmentIndex = -1
+    private var offlineRetryCount = 0
     private var segmentIndexOffset = 0
     private var followsSystemRate = true
     private var speechRate = 5
@@ -204,17 +208,17 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         httpEngine = nil
         offlineTask?.cancel()
         offlineTask = nil
-        offlineNextPrepareTask?.cancel()
-        offlineNextPrepareTask = nil
-        offlineNextPlayer?.stop()
-        offlineNextPlayer = nil
-        offlineNextPlayerIndex = -1
+        offlineNextDataTask?.cancel()
+        offlineNextDataTask = nil
+        offlineNextSegmentIndex = -1
         offlinePrefetchTasks.forEach { $0.cancel() }
         offlinePrefetchTasks.removeAll()
         offlineSegments = []
         offlineParagraphIndex = []
+        offlineSegmentPositions = []
         offlineSegmentIndex = 0
         offlineActive = false
+        offlineRetryCount = 0
         systemSegments = []
         systemSegmentIndex = 0
         segmentIndexOffset = 0
@@ -315,20 +319,22 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     func speakOffline(
         text: String,
         continuesAcrossChapters: Bool = false,
-        segmentIndexOffset: Int = 0
+        segmentIndexOffset: Int = 0,
+        paragraphOffsets: [Int] = []
     ) {
         stop()
         errorMessage = nil
         activateAudioSession()
         self.continuesAcrossChapters = continuesAcrossChapters
-        let split = splitOfflineSegments(for: text)
+        let split = splitOfflineSegments(for: text, paragraphOffsets: paragraphOffsets)
         offlineSegments = split.chunks
         offlineParagraphIndex = split.paragraphs
+        offlineSegmentPositions = split.positions
         guard !offlineSegments.isEmpty else { return }
         offlineSegmentIndex = 0
         offlineActive = true
-        offlineNextPlayer = nil
-        offlineNextPlayerIndex = -1
+        offlineNextDataTask = nil
+        offlineNextSegmentIndex = -1
         self.segmentIndexOffset = max(segmentIndexOffset, 0)
         isSpeaking = true
         isPaused = false
@@ -386,112 +392,141 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             stop()
             return
         }
-        updateOfflineSegmentIndex()
-
-        // 上一句播放时已经把下一句合成并 prepare 好，直接无缝接上，避免句间停顿。
-        if let ready = offlineNextPlayer, offlineNextPlayerIndex == offlineSegmentIndex {
-            offlineNextPlayer = nil
-            offlineNextPlayerIndex = -1
-            audioPlayer = ready
-            ready.delegate = self
-            isPaused = false
-            isSpeaking = ready.play()
-            afterOfflineSegmentStarted()
-            return
-        }
-        if offlineNextPlayer != nil {
-            offlineNextPlayer?.stop()
-            offlineNextPlayer = nil
-            offlineNextPlayerIndex = -1
-        }
-
-        let text = offlineSegments[offlineSegmentIndex]
+        let index = offlineSegmentIndex
+        let text = offlineSegments[index]
         let sid = offlineVoiceID
         let speed = offlineSpeechSpeed
+
+        // 当前句正在合成（暂停后继续）时，保留已经为“下一句”准备好的数据，别白算。
+        let prepared: Task<Data, Error>?
+        if offlineNextSegmentIndex == index, let task = offlineNextDataTask {
+            prepared = task
+            offlineNextDataTask = nil
+            offlineNextSegmentIndex = -1
+        } else {
+            prepared = nil
+            if offlineNextSegmentIndex != index + 1 {
+                offlineNextDataTask?.cancel()
+                offlineNextDataTask = nil
+                offlineNextSegmentIndex = -1
+            }
+        }
+
         offlineTask?.cancel()
+        isSpeaking = true
+        isPaused = false
         offlineTask = Task { [weak self] in
             guard let self else { return }
-            // 留出一帧让界面先把当前段翻到位，再开始出声，避免"声音先到、画面晚一句"。
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            guard !Task.isCancelled else { return }
             do {
-                let data = try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
+                let data = try await self.offlineAudioData(text: text, sid: sid, speed: speed, prepared: prepared)
                 try Task.checkCancellation()
                 try self.playBufferedHTTPAudio(data)
+                guard !Task.isCancelled else { return }
+                self.markOfflineSegmentStarted(index)
                 self.isPaused = false
                 self.updateNowPlaying()
                 if !self.isSpeaking { throw CocoaError(.fileReadCorruptFile) }
-                self.afterOfflineSegmentStarted()
+                self.prepareFollowingOfflineSegment()
             } catch is CancellationError {
                 return
             } catch {
-                self.errorMessage = error.localizedDescription
-                self.stop()
+                guard !Task.isCancelled else { return }
+                // 合成/解码偶发失败时再试一次，避免一句话失败就让整章朗读停住。
+                do {
+                    let retry = try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
+                    try Task.checkCancellation()
+                    try self.playBufferedHTTPAudio(retry)
+                    self.markOfflineSegmentStarted(index)
+                    self.isPaused = false
+                    self.updateNowPlaying()
+                    if !self.isSpeaking { throw CocoaError(.fileReadCorruptFile) }
+                    self.prepareFollowingOfflineSegment()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.errorMessage = error.localizedDescription
+                    self.stop()
+                }
             }
         }
     }
 
-    private func updateOfflineSegmentIndex() {
-        if offlineParagraphIndex.indices.contains(offlineSegmentIndex) {
-            currentSegmentIndex = segmentIndexOffset + offlineParagraphIndex[offlineSegmentIndex]
+    private func offlineAudioData(
+        text: String,
+        sid: Int,
+        speed: Float,
+        prepared: Task<Data, Error>?
+    ) async throws -> Data {
+        if let prepared {
+            return try await withTaskCancellationHandler {
+                try await prepared.value
+            } onCancel: {
+                prepared.cancel()
+            }
+        }
+        return try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
+    }
+
+    /// 声音真正开始播放时才更新“读到哪了”，文字和翻页不会提前跑。
+    private func markOfflineSegmentStarted(_ index: Int) {
+        guard offlineSegments.indices.contains(index) else { return }
+        offlineRetryCount = 0
+        if offlineParagraphIndex.indices.contains(index) {
+            let paragraph = segmentIndexOffset + offlineParagraphIndex[index]
+            if currentSegmentIndex != paragraph { currentSegmentIndex = paragraph }
+        }
+        if offlineSegmentPositions.indices.contains(index) {
+            let position = offlineSegmentPositions[index]
+            if currentSpokenOffset != position { currentSpokenOffset = position }
         }
     }
 
-    /// 当前句开始播放后：预取后续若干句，并提前合成、准备下一句的播放器。
-    private func afterOfflineSegmentStarted() {
-        updateNowPlaying()
-        let ahead = Array(offlineSegments.dropFirst(offlineSegmentIndex + 1).prefix(5))
-        offlinePrefetchTasks.forEach { $0.cancel() }
-        offlinePrefetchTasks.removeAll()
-        prefetchOfflineTexts(ahead)
-        prepareNextOfflinePlayer()
-    }
-
-    /// 后台合成下一句并创建好 AVAudioPlayer，delegate 回调时直接 play，消除句间空隙。
-    private func prepareNextOfflinePlayer() {
-        let nextIndex = offlineSegmentIndex + 1
-        guard offlineSegments.indices.contains(nextIndex) else { return }
-        if offlineNextPlayer != nil, offlineNextPlayerIndex == nextIndex { return }
-        let text = offlineSegments[nextIndex]
+    /// 当前句开始播放后：优先合成下一句（只拿 WAV 数据），再往后预取几句。
+    private func prepareFollowingOfflineSegment() {
+        let next = offlineSegmentIndex + 1
+        guard offlineSegments.indices.contains(next) else { return }
+        let text = offlineSegments[next]
         let sid = offlineVoiceID
         let speed = offlineSpeechSpeed
-        offlineNextPrepareTask?.cancel()
-        offlineNextPrepareTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let data = try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
-                try Task.checkCancellation()
-                let player = try AVAudioPlayer(data: data)
-                player.prepareToPlay()
-                guard !Task.isCancelled, self.offlineActive,
-                      self.offlineSegmentIndex + 1 == nextIndex else { return }
-                self.offlineNextPlayer?.stop()
-                self.offlineNextPlayer = player
-                self.offlineNextPlayerIndex = nextIndex
-            } catch {
-                // 预准备失败不打断播放，等真正切到这句时再走常规合成路径并提示错误。
+
+        offlinePrefetchTasks.forEach { $0.cancel() }
+        offlinePrefetchTasks.removeAll()
+
+        if offlineNextSegmentIndex != next || offlineNextDataTask == nil {
+            offlineNextDataTask?.cancel()
+            offlineNextSegmentIndex = next
+            offlineNextDataTask = Task(priority: .userInitiated) {
+                try await OfflineTTSService.shared.wav(text: text, sid: sid, speed: speed)
             }
         }
+        let further = Array(offlineSegments.dropFirst(next + 1).prefix(6))
+        prefetchOfflineTexts(further)
     }
 
     /// 按标点切句并合并成 40~48 字左右的小段，首句更短，出声更快。
-    private func splitOfflineSegments(for text: String) -> (chunks: [String], paragraphs: [Int]) {
-        let paragraphs = segments(for: text)
+    private func splitOfflineSegments(
+        for text: String,
+        paragraphOffsets: [Int] = []
+    ) -> (chunks: [String], paragraphs: [Int], positions: [Int]) {
+        // 始终按换行拆段落：离线朗读不按“页”切，避免页尾停播与页间不同步。
+        let paragraphs = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         var chunks: [String] = []
         var owners: [Int] = []
+        var positions: [Int] = []
+
         for (paragraphIndex, paragraph) in paragraphs.enumerated() {
+            var localChunks: [String] = []
             var buffer = ""
             func flush() {
                 let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    chunks.append(trimmed)
-                    owners.append(paragraphIndex)
-                }
+                if !trimmed.isEmpty { localChunks.append(trimmed) }
                 buffer = ""
             }
             for sentence in Self.sentences(in: paragraph) {
                 // 第一句尽量短（≤16 字），让首声尽快出来；之后 44 字左右一段，减少切段次数。
-                let isFirstChunk = chunks.isEmpty && buffer.isEmpty
+                let isFirstChunk = chunks.isEmpty && localChunks.isEmpty && buffer.isEmpty
                 let limit = isFirstChunk ? 16 : 44
                 if buffer.count + sentence.count <= limit {
                     buffer += sentence
@@ -507,31 +542,42 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                         cutIndex = mark + 1
                     }
                     let head = String(characters[0..<cutIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !head.isEmpty {
-                        chunks.append(head)
-                        owners.append(paragraphIndex)
-                    }
+                    if !head.isEmpty { localChunks.append(head) }
                     let rest = String(characters[cutIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if rest.count <= 80 {
                         buffer = rest
                     } else {
                         for piece in Self.splitLongSentence(rest, limit: 60) {
-                            chunks.append(piece)
-                            owners.append(paragraphIndex)
+                            localChunks.append(piece)
                         }
                     }
                 } else if sentence.count <= 80 {
                     buffer = sentence
                 } else {
                     for piece in Self.splitLongSentence(sentence, limit: 60) {
-                        chunks.append(piece)
-                        owners.append(paragraphIndex)
+                        localChunks.append(piece)
                     }
                 }
             }
             flush()
+
+            let base = paragraphOffsets.indices.contains(paragraphIndex) ? paragraphOffsets[paragraphIndex] : 0
+            var searchStart = paragraph.startIndex
+            for chunk in localChunks {
+                let found = paragraph.range(of: chunk, range: searchStart..<paragraph.endIndex)
+                let utf16Offset: Int
+                if let found {
+                    utf16Offset = paragraph.utf16.distance(from: paragraph.startIndex, to: found.lowerBound)
+                    searchStart = found.upperBound
+                } else {
+                    utf16Offset = paragraph.utf16.distance(from: paragraph.startIndex, to: searchStart)
+                }
+                chunks.append(chunk)
+                owners.append(paragraphIndex)
+                positions.append(base + utf16Offset)
+            }
         }
-        return (chunks, owners)
+        return (chunks, owners, positions)
     }
 
     private static let offlineSentenceTerminators: Set<Character> = [
@@ -822,11 +868,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         audioPlayer = nil
         offlineTask?.cancel()
         offlineTask = nil
-        offlineNextPrepareTask?.cancel()
-        offlineNextPrepareTask = nil
-        offlineNextPlayer?.stop()
-        offlineNextPlayer = nil
-        offlineNextPlayerIndex = -1
+        offlineNextDataTask?.cancel()
+        offlineNextDataTask = nil
+        offlineNextSegmentIndex = -1
     }
 
     private func changeSystemSegment(to index: Int) {
@@ -939,8 +983,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        // 只认当前正在播的播放器；旧播放器的迟到回调不能把新一句的播放状态清掉。
+        guard audioPlayer === player else { return }
         audioPlayer = nil
         guard flag else {
+            if offlineActive, offlineRetryCount < 2 {
+                offlineRetryCount += 1
+                playCurrentOfflineSegment()
+                return
+            }
             errorMessage = offlineActive ? "离线语音播放失败" : "HTTP TTS 音频播放失败"
             stop()
             return

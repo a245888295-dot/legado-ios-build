@@ -400,16 +400,19 @@ struct ReaderView: View {
             updateIdleTimer()
         }
         .onChange(of: speech.completionCount) { _ in
-            if readAloudByPage {
+            if readAloudByPage && !usesOfflineEngine {
                 continueSpeechToNextPage()
             } else {
                 continueSpeechToNextChapter()
             }
         }
         .onChange(of: speech.currentSegmentIndex) { index in
-            guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+            guard !usesOfflineEngine, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
             let target = model.paragraphs[index].id
             if readerJumpPosition != target { readerJumpPosition = target }
+        }
+        .onChange(of: speech.currentSpokenOffset) { offset in
+            syncReaderToSpokenOffset(offset)
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -2265,7 +2268,8 @@ struct ReaderView: View {
 
     private func startConfiguredSpeech() {
         guard !model.hasImageContent else { return }
-        if readAloudByPage {
+        // 离线朗读始终按“从当前位置读到本章末尾”连续合成；按页朗读只留给系统/在线引擎。
+        if readAloudByPage && !usesOfflineEngine {
             guard !readerPageRanges.isEmpty else {
                 guard !model.content.isEmpty else { return }
                 let generation = speechStartGeneration
@@ -2285,9 +2289,8 @@ struct ReaderView: View {
             return
         }
         let start = model.paragraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
-        let text = model.paragraphs.indices.contains(start)
-            ? model.paragraphs[start...].map(\.text).joined(separator: "\n")
-            : model.content
+        let tail = model.paragraphs.indices.contains(start) ? Array(model.paragraphs[start...]) : []
+        let text = tail.isEmpty ? model.content : tail.map(\.text).joined(separator: "\n")
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
@@ -2300,12 +2303,26 @@ struct ReaderView: View {
             speech.speakOffline(
                 text: text,
                 continuesAcrossChapters: true,
-                segmentIndexOffset: start
+                segmentIndexOffset: start,
+                paragraphOffsets: tail.map(\.id)
             )
             prefetchNextChapterSpeechOffline()
         } else {
             speech.speak(text, continuesAcrossChapters: true, segmentIndexOffset: start)
         }
+    }
+
+    /// 离线朗读播到哪一句，页面就跟到哪一句。
+    /// 当前页已包含这句、或这句在更前面时不翻页；只有读到下一页的内容才向前翻。
+    private func syncReaderToSpokenOffset(_ offset: Int) {
+        guard usesOfflineEngine, !model.content.isEmpty else { return }
+        let total = model.content.utf16.count
+        let target = min(max(offset, 0), max(total - 1, 0))
+        if pageAnimation != 3,
+           let page = readerPageRanges.first(where: { NSLocationInRange(readerPosition, $0) }) {
+            if target < NSMaxRange(page) { return }
+        }
+        if readerJumpPosition != target { readerJumpPosition = target }
     }
 
     private func speakPage(at index: Int, from position: Int? = nil) {
