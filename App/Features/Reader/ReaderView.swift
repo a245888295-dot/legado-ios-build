@@ -640,6 +640,7 @@ struct ReaderView: View {
 
     private var readerTextConfiguration: ReaderTextView {
         ReaderTextView(
+            chapterIndex: model.currentIndex,
             text: readerDisplayText,
             title: model.title,
             previousTitle: pageAnimation == 3 ? model.previousTitle : nil,

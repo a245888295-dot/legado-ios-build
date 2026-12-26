@@ -167,6 +167,8 @@ private final class ReaderLayoutTextView: UITextView {
 }
 
 struct ReaderTextView: UIViewRepresentable {
+    /// 当前章节在目录中的索引。章节切换必须重置页位置，不能沿用上一章的滚动偏移。
+    var chapterIndex: Int = 0
     let text: String
     let title: String
     let previousTitle: String?
@@ -294,18 +296,21 @@ struct ReaderTextView: UIViewRepresentable {
         let displaysTitle = titleMode != 2 || isVolume
         let titlePrefix = displaysTitle && !title.isEmpty ? title + "\n" : ""
         let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(foregroundColor.hash)"
-        if context.coordinator.styleKey != styleKey {
+        let chapterChanged = context.coordinator.renderedChapterIndex != chapterIndex
+        if context.coordinator.styleKey != styleKey || chapterChanged {
             if context.coordinator.shouldDeferRender(in: view) {
                 context.coordinator.needsDeferredRender = true
                 return
             }
-            let primaryContentChanged = context.coordinator.primaryContentKey != primaryContentKey
+            let primaryContentChanged = chapterChanged || context.coordinator.primaryContentKey != primaryContentKey
             let visiblePosition = context.coordinator.contentCharacter(at: view.contentOffset, in: view)
             context.coordinator.resetAutoReadForPageChange()
             context.coordinator.resetPageRangeRetry()
             context.coordinator.contentKey = contentKey
             context.coordinator.primaryContentKey = primaryContentKey
             context.coordinator.styleKey = styleKey
+            context.coordinator.renderedChapterIndex = chapterIndex
+            if chapterChanged { context.coordinator.lastJumpPosition = nil }
             (view as? ReaderLayoutTextView)?.invalidateUnderline()
             let typography = ReaderTypography(configuration: self)
             let bodyAttributes = typography.bodyAttributes
@@ -346,6 +351,10 @@ struct ReaderTextView: UIViewRepresentable {
             context.coordinator.isApplyingContent = true
             context.coordinator.programmaticScrollGeneration = context.coordinator.layoutGeneration
             view.attributedText = rendered
+            // 分页模式下换章是整章替换。UITextView 会尽量保留旧的 contentOffset，
+            // 如果新章比旧章短就会被 clamp 到末尾，看起来像“跳到下一章中间/结尾”。
+            // 在交给异步定位之前先回到开头，杜绝这一帧的错误画面。
+            if effectivePageAnimation != 3 { view.setContentOffset(.zero, animated: false) }
             context.coordinator.isApplyingContent = false
             context.coordinator.scroll(
                 to: primaryContentChanged ? requestedPosition : visiblePosition,
@@ -395,6 +404,7 @@ struct ReaderTextView: UIViewRepresentable {
         var contentKey = 0
         var primaryContentKey = 0
         var styleKey = ""
+        var renderedChapterIndex = -1
         var renderedPrefixLength = 0
         var currentSectionStart = 0
         var currentBodyEnd = 0
@@ -638,9 +648,16 @@ struct ReaderTextView: UIViewRepresentable {
                         view.layoutManager.ensureLayout(for: view.textContainer)
                     }
                     let pages = self.pages(in: view)
-                    let page = characterPosition == 0 ? pages.first : pages.first {
-                        NSLocationInRange(location, $0.characterRange)
-                    } ?? pages.last
+                    // 找不到精确包含位置时，取“起点不超过该位置”的最近一页；
+                    // 之前兜底到 pages.last 会在位置越界时直接跳到章尾，表现为乱跳。
+                    let page: ReaderTextPage?
+                    if characterPosition == 0 {
+                        page = pages.first
+                    } else {
+                        page = pages.first { NSLocationInRange(location, $0.characterRange) }
+                            ?? pages.last { $0.characterRange.location <= location }
+                            ?? pages.first
+                    }
                     view.setContentOffset(CGPoint(x: 0, y: page?.offset ?? 0), animated: false)
                     self.updatePageMask(in: view)
                     self.reportPage(in: view)
