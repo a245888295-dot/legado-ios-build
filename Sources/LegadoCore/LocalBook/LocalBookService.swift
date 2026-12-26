@@ -94,6 +94,132 @@ private struct TxtHeadingMatch {
     var previousLength: Int
 }
 
+/// 本地 TXT 的整本正文内存缓存：进入阅读页时按章节一次性把整本书解码常驻，
+/// 之后翻章只查内存，不再反复打开文件、seek、解码。
+/// 单本超过 `wholeBookByteLimit` 时退化为最近章节 LRU 缓存，避免超大文件占内存。
+public final class LocalTextBookCache: @unchecked Sendable {
+    public static let shared = LocalTextBookCache()
+
+    /// 允许整本常驻的文件大小上限（解码后 UTF-16 约占 2 倍内存）。
+    public static let wholeBookByteLimit = 12 * 1024 * 1024
+    private static let maximumRetainedChapters = 16
+    private static let maximumCachedCharacters = 24_000_000
+
+    private final class Entry {
+        let signature: String
+        var chapters: [Int: String]
+        var order: [Int]
+        var lastAccess: TimeInterval
+        let isWholeBook: Bool
+
+        init(signature: String, chapters: [Int: String], isWholeBook: Bool) {
+            self.signature = signature
+            self.chapters = chapters
+            self.order = Array(chapters.keys)
+            self.lastAccess = Date().timeIntervalSince1970
+            self.isWholeBook = isWholeBook
+        }
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    private init() {}
+
+    public static func signature(for url: URL) -> String? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize else { return nil }
+        let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(size)|\(Int64(modified))"
+    }
+
+    /// 读取某章缓存正文；文件被替换/修改后自动失效。
+    public func content(bookURL: String, fileURL: URL, chapterIndex: Int) -> String? {
+        let current = Self.signature(for: fileURL)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[bookURL] else { return nil }
+        if let current, entry.signature != current {
+            entries.removeValue(forKey: bookURL)
+            return nil
+        }
+        guard let value = entry.chapters[chapterIndex] else { return nil }
+        touch(entry, chapterIndex: chapterIndex)
+        return value
+    }
+
+    /// 不校验文件、纯内存读取（翻章同步快路径用）。
+    public func cachedContent(bookURL: String, chapterIndex: Int) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[bookURL], let value = entry.chapters[chapterIndex] else { return nil }
+        touch(entry, chapterIndex: chapterIndex)
+        return value
+    }
+
+    public func storeChapter(bookURL: String, fileURL: URL, chapterIndex: Int, content: String) {
+        guard let current = Self.signature(for: fileURL) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let entry: Entry
+        if let existing = entries[bookURL], existing.signature == current {
+            entry = existing
+        } else {
+            entry = Entry(signature: current, chapters: [:], isWholeBook: false)
+            entries[bookURL] = entry
+        }
+        entry.chapters[chapterIndex] = content
+        touch(entry, chapterIndex: chapterIndex)
+        if !entry.isWholeBook { trimChapters(entry) }
+        evictIfNeeded(keeping: bookURL)
+    }
+
+    /// 整本安装（后台预载完成后一次放入）。
+    public func install(bookURL: String, fileURL: URL, chapters: [Int: String]) {
+        guard let current = Self.signature(for: fileURL), !chapters.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries[bookURL] = Entry(signature: current, chapters: chapters, isWholeBook: true)
+        evictIfNeeded(keeping: bookURL)
+    }
+
+    public func remove(bookURL: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = entries.removeValue(forKey: bookURL)
+    }
+
+    private func touch(_ entry: Entry, chapterIndex: Int) {
+        entry.lastAccess = Date().timeIntervalSince1970
+        if let index = entry.order.firstIndex(of: chapterIndex) {
+            entry.order.remove(at: index)
+        }
+        entry.order.append(chapterIndex)
+    }
+
+    private func trimChapters(_ entry: Entry) {
+        while entry.order.count > Self.maximumRetainedChapters, let oldest = entry.order.first {
+            entry.order.removeFirst()
+            entry.chapters.removeValue(forKey: oldest)
+        }
+    }
+
+    private func evictIfNeeded(keeping key: String) {
+        func cost(_ entry: Entry) -> Int {
+            entry.chapters.values.reduce(0) { $0 + $1.utf16.count }
+        }
+        var total = entries.values.reduce(0) { $0 + cost($1) }
+        while total > Self.maximumCachedCharacters, entries.count > 1,
+              let victim = entries.filter({ $0.key != key }).min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key {
+            if let removed = entries.removeValue(forKey: victim) {
+                total -= cost(removed)
+            } else {
+                break
+            }
+        }
+    }
+}
+
 public struct LocalBookService: Sendable {
     public var maximumFileSize: Int64
     public var tocRules: [TxtTocRule]
@@ -346,6 +472,13 @@ public struct LocalBookService: Sendable {
         }
         guard let url = URL(string: book.bookUrl), url.isFileURL,
               FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
+        let cacheKey = Self.cacheKey(for: chapter)
+        // 整本已进入内存时直接返回，零 IO、零解码。
+        if let cached = LocalTextBookCache.shared.content(
+            bookURL: book.bookUrl, fileURL: url, chapterIndex: cacheKey
+        ) {
+            return .init(title: chapter.title, content: cached, pagesVisited: 1)
+        }
         try validateFile(url)
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let start = max(Int(chapter.start ?? 0), 0)
@@ -372,8 +505,61 @@ public struct LocalBookService: Sendable {
             encoding = try decode(probe, allowTruncatedTail: fileSize > probe.count).encoding
         }
         guard let decodedContent = String(data: contentData, encoding: encoding) else { throw LocalBookError.unreadableEncoding }
-        let content = decodedContent.replacingOccurrences(of: #"^[\n\s]+"#, with: "　　", options: .regularExpression)
+        let content = Self.normalizeTextChapter(decodedContent)
+        LocalTextBookCache.shared.storeChapter(
+            bookURL: book.bookUrl, fileURL: url, chapterIndex: cacheKey, content: content
+        )
         return .init(title: chapter.title, content: content, pagesVisited: 1)
+    }
+
+    private static func cacheKey(for chapter: BookChapter) -> Int {
+        chapter.start.map { Int($0) } ?? chapter.index
+    }
+
+    /// 去掉章节开头空行，用全角空格统一首行缩进。
+    static func normalizeTextChapter(_ text: String) -> String {
+        text.replacingOccurrences(of: #"^[\n\s]+"#, with: "　　", options: .regularExpression)
+    }
+
+    /// 打开本地 TXT 时在后台把整本正文按章节字节范围一次性解码进内存。
+    /// 之后翻章直接命中内存，不再反复打开文件、seek、解码。
+    /// 超过 `LocalTextBookCache.wholeBookByteLimit` 的大文件跳过整本常驻，仍按章缓存。
+    public func preloadTextBook(book: Book, chapters: [BookChapter]) {
+        guard let url = URL(string: book.bookUrl), url.isFileURL,
+              url.pathExtension.lowercased() == "txt",
+              FileManager.default.fileExists(atPath: url.path) else { return }
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let fileSize = values.fileSize, fileSize > 0,
+              fileSize <= LocalTextBookCache.wholeBookByteLimit else { return }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else { return }
+        let encoding: String.Encoding
+        let bom: Int
+        if let charset = book.charset, let stored = self.encoding(named: charset) {
+            if stored == .utf16 {
+                encoding = data.starts(with: [0xFF, 0xFE]) ? .utf16LittleEndian : .utf16BigEndian
+            } else {
+                encoding = stored
+            }
+            bom = self.bomLength(in: data, encoding: encoding)
+        } else if let decoded = try? decode(Data(data.prefix(512_000)), allowTruncatedTail: data.count > 512_000) {
+            encoding = decoded.encoding
+            bom = decoded.bomLength
+        } else {
+            return
+        }
+        var output: [Int: String] = [:]
+        output.reserveCapacity(chapters.count)
+        for chapter in chapters where !chapter.isVolume {
+            if Task.isCancelled { return }
+            let start = max(Int(chapter.start ?? Int64(bom)), 0)
+            let end = min(Int(chapter.end ?? Int64(data.count)), data.count)
+            guard start < end, start >= 0, end <= data.count else { continue }
+            guard let decoded = String(data: data.subdata(in: start..<end), encoding: encoding) else { continue }
+            output[Self.cacheKey(for: chapter)] = Self.normalizeTextChapter(decoded)
+        }
+        guard !output.isEmpty else { return }
+        LocalTextBookCache.shared.install(bookURL: book.bookUrl, fileURL: url, chapters: output)
     }
 
     private func read(_ book: Book) throws -> (charset: String, encoding: String.Encoding, bomLength: Int, data: Data) {

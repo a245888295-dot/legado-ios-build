@@ -86,6 +86,8 @@ final class ReaderViewModel: ObservableObject {
     private var prefetchedChapters: [Int: PrefetchedChapter] = [:]
     private var prefetchTasks: [Int: Task<Void, Never>] = [:]
     private var prefetchBookURL = ""
+    private var lastRules: [ReplaceRule] = []
+    private var didStartLocalPreload = false
 
     func bookmarks(at position: Int, in bookmarks: [Bookmark], pageRange: NSRange? = nil) -> [Bookmark] {
         bookmarks.filter { bookmark in
@@ -273,7 +275,22 @@ final class ReaderViewModel: ObservableObject {
         pendingSourceContent = report.verifiedContent
     }
 
+    /// 本地 TXT：进入阅读页就在后台把整本正文解码到内存，之后翻章不再读盘解码。
+    func preloadLocalTextIfNeeded() {
+        guard !didStartLocalPreload, source == nil, demoChapterContent == nil else { return }
+        guard let url = URL(string: book.bookUrl), url.isFileURL,
+              url.pathExtension.lowercased() == "txt" else { return }
+        didStartLocalPreload = true
+        let snapshotBook = book
+        let snapshotChapters = chapters
+        let service = localService
+        Task.detached(priority: .utility) {
+            service.preloadTextBook(book: snapshotBook, chapters: snapshotChapters)
+        }
+    }
+
     func load(rules: [ReplaceRule], forceRefresh: Bool = false, prefetchNextChapter: Bool = true) async {
+        lastRules = rules
         guard (content.isEmpty || forceRefresh), !isLoading else { return }
         guard let chapter = currentChapter else { return }
         let requestedIndex = currentIndex
@@ -604,6 +621,23 @@ final class ReaderViewModel: ObservableObject {
             loadedFromCache = true
             hasLoadedCurrentChapter = true
             isLoading = false
+        } else if let cached = localCachedContent(for: index) {
+            // 本地 TXT 整本已在内存：翻章同步取出正文，不再先清空正文等异步任务，
+            // 避免出现“正在打开本章”空白和与旧章节滚动位置串位的竞态。
+            let chapter = chapters[index]
+            let processed = sanitizer.process(
+                book: book,
+                chapter: chapter,
+                content: cached,
+                rules: usesReplaceRules ? lastRules : []
+            )
+            title = processed.title
+            content = processed.content
+            paragraphs = Self.makeParagraphs(processed.content)
+            diagnostics = processed.diagnostics
+            loadedFromCache = true
+            hasLoadedCurrentChapter = true
+            isLoading = false
         } else {
             title = chapters[index].title
             content = ""
@@ -614,9 +648,17 @@ final class ReaderViewModel: ObservableObject {
         }
     }
 
+    /// 本地 TXT 整本内存缓存命中时直接返回章节原文。
+    private func localCachedContent(for index: Int) -> String? {
+        guard source == nil, demoChapterContent == nil, chapters.indices.contains(index) else { return nil }
+        let chapter = chapters[index]
+        guard !chapter.isVolume, let start = chapter.start else { return nil }
+        return LocalTextBookCache.shared.cachedContent(bookURL: book.bookUrl, chapterIndex: Int(start))
+    }
+
     /// 预读当前章节前后几章。只做本地书：本地读一章是毫秒级的事，
     /// 提前放进内存就能让翻章变成零等待；网络书还是按需加载，避免白耗流量。
-    func prefetchAdjacent(rules: [ReplaceRule], radius: Int = 2) {
+    func prefetchAdjacent(rules: [ReplaceRule], radius: Int = 4) {
         guard source == nil, demoChapterContent == nil, !chapters.isEmpty else { return }
         if prefetchBookURL != book.bookUrl {
             for task in prefetchTasks.values { task.cancel() }

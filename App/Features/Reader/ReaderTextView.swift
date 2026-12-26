@@ -344,6 +344,7 @@ struct ReaderTextView: UIViewRepresentable {
                 ))
             }
             context.coordinator.isApplyingContent = true
+            context.coordinator.programmaticScrollGeneration = context.coordinator.layoutGeneration
             view.attributedText = rendered
             context.coordinator.isApplyingContent = false
             context.coordinator.scroll(
@@ -421,6 +422,9 @@ struct ReaderTextView: UIViewRepresentable {
         private var pendingContinuationPosition: Int?
         var needsDeferredRender = false
         var isApplyingContent = false
+        /// 非 0 表示程序正在设置新位置（翻章/跳转）；这期间旧 contentOffset 触发的
+        /// scrollViewDidScroll 不能把新章节的 readerPosition 覆盖成旧位置对应的字符。
+        var programmaticScrollGeneration = 0
         private var isTurningPage = false
         /// 是否已挂上音量键监听，避免重复注册。
         private var isListeningVolumeKeys = false
@@ -613,6 +617,7 @@ struct ReaderTextView: UIViewRepresentable {
             guard !view.text.isEmpty else { return }
             layoutGeneration &+= 1
             let generation = layoutGeneration
+            programmaticScrollGeneration = generation
             let prefix = characterPosition == 0 && parent.pageAnimation == 3
                 ? currentSectionStart
                 : renderedPrefixLength
@@ -623,6 +628,9 @@ struct ReaderTextView: UIViewRepresentable {
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.layoutGeneration == generation else { return }
+                defer {
+                    if self.layoutGeneration == generation { self.programmaticScrollGeneration = 0 }
+                }
                 if self.parent.pageAnimation != 3 {
                     // 分页缓存命中时不再整章重排（低端机上整章 ensureLayout 会卡住主线程，语音已经往下读了页面才翻）。
                     let key = "\(self.styleKey)|\(view.bounds.size)|\(view.textContainerInset)|\(view.textContainer.size.width)"
@@ -779,7 +787,7 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isRenderingAutoPage, !isApplyingContent else { return }
+            guard !isRenderingAutoPage, !isApplyingContent, programmaticScrollGeneration == 0 else { return }
             guard let view = scrollView as? UITextView, !view.text.isEmpty else { return }
             if parent.isLoadingNextChapter, !didRequestLoadingCancellation {
                 let textBottom = max(

@@ -338,6 +338,7 @@ struct ReaderView: View {
         .sheet(isPresented: $showsClickActionSettings) { clickActionSettings }
         .sheet(isPresented: $showsContentEditor) { contentEditor }
         .task(id: model.chapterLoadGeneration) {
+            model.preloadLocalTextIfNeeded()
             isWaitingForNextChapter = false
             isWaitingForPreviousChapter = false
             // 预读命中时正文已经在内存里（hasLoadedCurrentChapter 为 true），
@@ -700,6 +701,7 @@ struct ReaderView: View {
                     // previous chapter while progress is saved under the next.
                     model.goNext()
                     readerPosition = model.requestedPosition
+                    readerRenderRevision &+= 1
                     if let snapshot { playChapterFlip(snapshot, forward: true) }
                 } else {
                     isAutoReading = false
